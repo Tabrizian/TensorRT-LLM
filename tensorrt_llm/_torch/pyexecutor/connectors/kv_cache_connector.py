@@ -180,6 +180,12 @@ class KvCacheConnectorWorker(ABC):
     # Opt in only when transfers, endpoints and completion are owner-local,
     # and the backend can safely share compatible cache content across owners.
     supports_attention_dp: bool = False
+    # Context-only speculation never rejects draft tokens. Opt in only when
+    # transfers include every target and draft layer in the registered pool.
+    supports_speculative_prefill: bool = False
+    # A whole-block connector can prefer complete local matches to the
+    # one-model draft's lookahead backoff. Only draft acceptance can change.
+    drops_reuse_match_backoff: bool = False
 
     def __init__(self, llm_args: TorchLlmArgs):
         self._llm_args = llm_args
@@ -360,6 +366,20 @@ class KvCacheConnectorWorker(ABC):
         """
         return []
 
+    def get_failed_loads(self) -> List[int]:
+        """Return requests that ``get_finished`` reported done loading but whose bytes never arrived.
+
+        Called right after ``get_finished``; each ID is reported once. The
+        runtime treats such a load as a prefix miss: the request gives up the
+        pages the load was meant to fill and prefills again from what the local
+        prefix cache still holds, after the scheduler's ``load_failed``. A
+        failed load must have ended before it is reported, as every finished
+        one has: nothing may write into its pages afterwards. Supported with
+        attention DP or a single rank, where each request has one worker.
+        Defaults to none.
+        """
+        return []
+
     def shutdown(self) -> None:
         """Release whatever this worker holds, once the executor is done with it.
 
@@ -372,6 +392,20 @@ class KvCacheConnectorScheduler(ABC):
     # ADP creates one adapter per rank. Adapters may connect to the same
     # logical storage pool; their request and allocation state stays local.
     supports_attention_dp: bool = False
+    # Store keys must include draft prompt lookahead, and only computed whole
+    # blocks may be saved. The worker must opt in as well.
+    supports_speculative_prefill: bool = False
+    # Owner-local lookup followed by post-allocation asynchronous dispatch.
+    supports_scheduler_async_load: bool = False
+    scheduler_async_load_capacity: int = 0
+
+    def start_scheduler_async_loads(self, allocation_fence: AllocationFence) -> None:
+        """Dispatch accepted loads without changing an active forward's metadata.
+
+        Called only after destination allocation and runtime load ownership
+        are established. The worker must fence each destination before DMA.
+        """
+        raise NotImplementedError
 
     def __init__(self, llm_args: TorchLlmArgs):
         self._llm_args = llm_args
@@ -496,6 +530,20 @@ class KvCacheConnectorScheduler(ABC):
 
         Args:
             request: The request whose allocation was released.
+        """
+
+    def load_failed(self, request: LlmRequest) -> None:
+        """
+        Called when the worker reported this request's load as failed (``get_failed_loads``).
+
+        The runtime then releases the request's allocation the way it releases
+        a preemption victim's (``request_finished``, then ``request_reset``)
+        and prefills it again. A connector that would offer the same load on
+        readmission should offer this request no load again. Defaults to a
+        no-op.
+
+        Args:
+            request: The request whose prefix the runtime will recompute.
         """
 
     @abstractmethod
@@ -766,6 +814,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         scheduler: Optional[KvCacheConnectorScheduler],
         *,
         enable_attention_dp: bool = False,
+        speculative_prefill_only: bool = False,
     ) -> None:
         assert (scheduler is not None) == (enable_attention_dp or mpi_rank() == 0), (
             "A scheduler is required on every attention-DP owner, or only rank 0 for TP."
@@ -783,6 +832,20 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         #: because this disables most of the per-request path, which is too
         #: much to infer from a merely truthy value.
         self.capacity_only = worker.capacity_only is True
+        self.speculative_prefill_only = speculative_prefill_only is True
+        if self.speculative_prefill_only and not self.declares_speculative_prefill(
+            type(worker), None if scheduler is None else type(scheduler)
+        ):
+            raise NotImplementedError(
+                "Speculative prefill requires both connector halves to declare "
+                "supports_speculative_prefill=True."
+            )
+        self.supports_scheduler_async_load = (
+            scheduler is not None and scheduler.supports_scheduler_async_load is True
+        )
+        self.scheduler_async_load_capacity = (
+            scheduler.scheduler_async_load_capacity if scheduler is not None else 0
+        )
 
         # Requests that haven't yet been passed into get_finished.
         self.new_async_requests = AsyncRequests(dict(), dict())
@@ -815,6 +878,16 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._prefix_completion_tracker: PrefixLoadCompletionTracker | None = None
         self._deferred_load_terminations: Dict[int, LlmRequest] = {}
         self._finished_load_terminations: List[LlmRequest] = []
+        # Loads the worker reported as failed, kept until the request leaves
+        # `get_finished`; then the request waits in `_failed_load_requests` for
+        # the executor to recompute its prefix (`take_failed_loads`).
+        worker_method = getattr(type(worker), "get_failed_loads", None)
+        self._worker_reports_failed_loads = (
+            worker_method is not None
+            and worker_method is not KvCacheConnectorWorker.get_failed_loads
+        )
+        self._failed_load_ids: Set[int] = set()
+        self._failed_load_requests: List[LlmRequest] = []
 
     @staticmethod
     def validate_attention_dp(
@@ -832,6 +905,25 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                     "The connector must declare supports_attention_dp=True "
                     "and implement owner-local scheduling/transfers against a shared pool."
                 )
+
+    @staticmethod
+    def declares_speculative_prefill(worker_cls: type, scheduler_cls: Optional[type]) -> bool:
+        return all(
+            getattr(cls, "supports_speculative_prefill", False) is True
+            for cls in (worker_cls, scheduler_cls)
+            if cls is not None
+        )
+
+    def _validate_speculative_prefill_request(self, request: LlmRequest) -> None:
+        if (
+            self.speculative_prefill_only
+            and not request.is_dummy_request
+            and not request.is_context_only_request
+        ):
+            raise NotImplementedError(
+                "A speculative-prefill connector accepts context-only requests. "
+                "Use capacity_only or no connector on the generation server."
+            )
 
     def _run_on_leader(self, f: Callable[[], _SchedulerResult]) -> _SchedulerResult:
         """
@@ -909,6 +1001,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             self.enable_attention_dp and request.is_dummy_request
         ):
             return None
+        self._validate_speculative_prefill_request(request)
         if local_end < 0:
             raise ValueError("A prefix reservation cannot start before the prompt")
         existing = self.get_prefix_reservation(request)
@@ -1037,6 +1130,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         return bool(
             self._prefix_load_requests
             or self._finished_load_terminations
+            or self._failed_load_requests
             or self.new_async_requests.loading
             or self.pending_async_requests.loading
             or self.local_finished_async_requests.loading
@@ -1090,6 +1184,20 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._finished_load_terminations = []
         return finished
 
+    def take_failed_loads(self) -> List[LlmRequest]:
+        """Requests whose asynchronous load ended without its bytes, for the executor to recompute.
+
+        Each has left every load list, so its allocation may be released. The
+        connector's scheduler has been told (``load_failed``) not to offer the
+        load again.
+        """
+        failed = self._failed_load_requests
+        self._failed_load_requests = []
+        if self.scheduler is not None:
+            for request in failed:
+                self.scheduler.load_failed(request)
+        return failed
+
     def query_num_new_matched_tokens(
         self, request: LlmRequest, num_computed_tokens: int
     ) -> Tuple[int, bool]:
@@ -1116,6 +1224,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             # every request.
             return 0, False
 
+        self._validate_speculative_prefill_request(request)
         num_tokens, load_kv_async = self._run_on_leader(
             lambda: self.scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
         )
@@ -1314,6 +1423,29 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             requests.update(transfers.saving)
         return requests
 
+    def get_num_pending_loads(self) -> int:
+        return sum(
+            len(requests.loading)
+            for requests in (
+                self.new_async_requests,
+                self.pending_async_requests,
+                self.local_finished_async_requests,
+            )
+        )
+
+    def park_request_for_async_load(
+        self, request: LlmRequest, allocation_fence: AllocationFence
+    ) -> bool:
+        """Start an owner-local load while retaining its pages until completion."""
+        if request.request_id not in self.new_async_requests.loading:
+            return False
+        request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        self.new_async_requests.loading[request.request_id] = request
+        # A load-only admission may publish no compute batch to clear this delta.
+        self.scheduler_output_manager.external_loads.pop(request.request_id, None)
+        self.scheduler.start_scheduler_async_loads(allocation_fence)
+        return True
+
     def build_scheduler_output(
         self, scheduled_batch: ScheduledRequests, kv_cache_manager: "KVCacheManager"
     ) -> None:
@@ -1323,6 +1455,12 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             # which on a generation server is inter-token latency.
             # `handle_metadata` returns early when none was built.
             return
+        if self.speculative_prefill_only:
+            for request in (
+                *scheduled_batch.context_requests,
+                *scheduled_batch.generation_requests,
+            ):
+                self._validate_speculative_prefill_request(request)
         async_requests = AsyncRequests(
             {},
             {
@@ -1506,6 +1644,15 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         (finished_saving, finished_loading) = self.worker.get_finished(
             finished_gen_req_ids, started_loading_req_ids
         )
+        if self._worker_reports_failed_loads:
+            failed = set(self.worker.get_failed_loads())
+            if failed and not self.enable_attention_dp and mpi_world_size() > 1:
+                # Every shard of a tensor-parallel request would have to agree
+                # to recompute it; that vote does not exist.
+                raise RuntimeError(
+                    f"KV connector failed to load the prefix for requests {sorted(failed)}"
+                )
+            self._failed_load_ids.update(failed)
 
         # Remove the requests from our pending list that have finished locally.
         new_local_finished_async_requests = self.pending_async_requests.extract_by_id(
@@ -1537,6 +1684,17 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
         # For requests that have finished loading, move them back to the context state.
         for req in all_finished.loading.values():
+            if (
+                self._failed_load_ids
+                and req.request_id in self._failed_load_ids
+                and req.request_id not in self._deferred_load_terminations
+            ):
+                # Nothing usable arrived: the executor recomputes the prefix
+                # (`take_failed_loads`). A cancelled request just terminates.
+                self._failed_load_ids.discard(req.request_id)
+                self._failed_load_requests.append(req)
+                continue
+            self._failed_load_ids.discard(req.request_id)
             self._finish_load(req, is_async=True)
 
         if self.prefix_reservations_enabled:

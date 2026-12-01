@@ -12,7 +12,8 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.nvgpu import OperandMajorMode
-from cutlass.cutlass_dsl import Boolean, Int32, Int64
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import Boolean, Int32, Int64, dsl_user_op
 
 from .....api import ImplDesc, KernelClass, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
 from .....communication.nvlink_domain.one_round_router import _OneRoundRouter
@@ -60,6 +61,55 @@ def _internode_component():
 # One-round push dispatch: EP width from which it pays (EP8 measured slower) and the largest bucket.
 _ONE_ROUND_MIN_WORLD_SIZE = 16
 _ONE_ROUND_MAX_TOKENS_PER_RANK = 256
+# Pusher CTAs of the fence-free (tagged-word) one-round router at any width: its sorter loops over the (source rank,
+# source CTA) chunks, so EP32 pushes from 32 CTAs as EP16 does. The fenced router keeps one chunk per sorter thread
+# (512 // world pushers).
+_ONE_ROUND_TAGGED_PUSHER_CTAS = 32
+# Whether MoEs that apply the top-k weights at FC2 also take the one-round dispatch. Process-wide: a model opts in
+# before it builds any MegaMoE kernel (``enable_one_round_dispatch_fc2_weighted``), so every kernel of the process,
+# its compile cache and its symmetric-workspace sizing agree.
+_one_round_dispatch_fc2_weighted = False
+
+
+def enable_one_round_dispatch_fc2_weighted() -> None:
+    """Give MoEs whose top-k weights apply at FC2 the one-round push dispatch (EP16+, <= 256 tokens per rank)."""
+    global _one_round_dispatch_fc2_weighted
+    _one_round_dispatch_fc2_weighted = True
+
+
+# Speculative first-wave weight prefetch (one-round dispatch only, NVFP4, K-major weights). Between the kernel's
+# start (PDL, behind its router) and sizes_ready, HBM idles: the router's exchange is latency bound, and the token rows
+# reach the FC1 pool only ~2.5-4 us after the routing is known. The epilogue warps, idle until their first accumulator,
+# bulk-prefetch into L2 the FC1 weights the first wave will most likely claim: with every local expert holding one token
+# block, FC1 work id w is (local expert w // FC1 blocks, cluster block w % FC1 blocks), and every CTA takes one CTA
+# tile (its 128 weight rows and their scale factors) of the first ``waves`` x grid CTA tiles. A CTA that starts after
+# sizes_ready skips its share. Nothing else changes: the weights are loaded by the same TMA tiles in the same order, so
+# every output is bit for bit the kernel's without the prefetch; a wrong guess (an idle expert, a two-block expert)
+# only costs L2 room. Process-wide: a model opts in before it builds any MegaMoE kernel; it keys the kernel name.
+_speculative_weight_prefetch_waves = 0
+_SPECULATIVE_PREFETCH_CHUNK_BYTES = 2048
+
+
+def enable_speculative_weight_prefetch(waves: int = 1) -> None:
+    """Prefetch the first ``waves`` waves of FC1 weight tiles into L2 before the routing is known (one-round only)."""
+    global _speculative_weight_prefetch_waves
+    if isinstance(waves, bool) or not isinstance(waves, int) or waves < 0:
+        raise ValueError(f"waves must be a non-negative int, got {waves!r}.")
+    _speculative_weight_prefetch_waves = waves
+
+
+@dsl_user_op
+def _bulk_prefetch_l2(address: Int64, byte_count: Int32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [Int64(address).ir_value(), Int32(byte_count).ir_value()],
+        "cp.async.bulk.prefetch.L2.global [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
 
 _aot_symbol_prefix = "blackwell_mega_moe_aot"
 
@@ -139,6 +189,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             "token_back_mode": str,
             "reduce_topk_in_kernel": bool,
             "skip_topk_reduce": OptionalRequirement(bool),
+            # With skip_topk_reduce: the caller's reduce masks the routes outside [0, expert_count) itself (the
+            # TopkReduce semantics: zero both the cell and its score), so the kernel launches no route reset.
+            "skip_topk_reduce_consumer_masks": OptionalRequirement(bool),
             "helper_expert_count": OptionalRequirement(int),
             "total_helper_slots": OptionalRequirement(int),
             # Master switch of the internode code paths (False: main's NVLink-domain kernel), the
@@ -194,16 +247,28 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         # One-round push dispatch (``_OneRoundRouter``) for buckets of at most 256 tokens per rank at EP16 and
         # wider replaces the size broadcast, the metadata push and the token-in pull with one push round. FC1 reads
         # the same bytes. At EP8 the pushes cost more than the round trips they save. Its router does not carry
-        # per-token activation scales. It is measured on the DeepSeek-V4 MoE only, the one that applies the top-k
-        # weights at FC1.
+        # per-token activation scales. It is measured on the DeepSeek-V4 MoE, which applies the top-k weights at
+        # FC1, and on GLM-5.3 (top-k weights at FC2: the router publishes no FC1 scores and the combine applies
+        # the weights at the source, as with the metadata-push router), where its modeling_v2 target opts in.
         self.one_round_dispatch = (
             _ONE_ROUND_MIN_WORLD_SIZE <= self.world_size <= _OneRoundRouter.max_world_size
             and self.max_tokens_per_rank <= _ONE_ROUND_MAX_TOKENS_PER_RANK
             and not self.fc1_activation_per_token_scale
-            and self.apply_topk_at_fc1
+            and (self.apply_topk_at_fc1 or _one_round_dispatch_fc2_weighted)
         )
-        # The sorter waits on one counter per (source rank, source CTA), one thread each (512 per CTA).
+        # The fenced sorter waits on one counter per (source rank, source CTA), one thread each (512 per CTA); the
+        # tagged (fence-free) sorter loops over chunks, so its pusher count does not shrink with the width.
         self.one_round_cta_count = max(1, min(32, 512 // max(self.world_size, 1)))
+        if self.one_round_dispatch and _OneRoundRouter.tagged_routes_apply(
+            world_size=self.world_size,
+            apply_topk_at_fc1=self.apply_topk_at_fc1,
+            hidden_size=self.hidden_size,
+            quant_kind=self.quant_kind,
+        ):
+            self.one_round_cta_count = _ONE_ROUND_TAGGED_PUSHER_CTAS
+        # Speculative first-wave weight prefetch (``enable_speculative_weight_prefetch``); resolved in
+        # ``_resolve_speculative_weight_prefetch`` once the geometry is validated.
+        self.speculative_prefetch_waves = 0
 
         self.mma_tiler_mnk = impl_desc["mma_tiler_mnk"]
         self.cluster_shape_mn = impl_desc["cluster_shape_mn"]
@@ -222,6 +287,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         self.token_back_mode = impl_desc["token_back_mode"]
         self.reduce_topk_in_kernel = impl_desc["reduce_topk_in_kernel"]
         self.skip_topk_reduce = impl_desc.get("skip_topk_reduce", False)
+        self.skip_topk_reduce_consumer_masks = bool(impl_desc.get("skip_topk_reduce_consumer_masks", False))
         self.helper_expert_count = impl_desc.get("helper_expert_count", 0)
         if type(self.helper_expert_count) is not int or self.helper_expert_count < 0:
             raise ValueError("helper_expert_count must be a non-negative exact int")
@@ -293,6 +359,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
 
         self._validate_geometry()
         self._resolve_schedule_hint()
+        self._resolve_speculative_weight_prefetch()
         mma_cta_count = 2 if self.use_2cta_instrs else 1
         mma_instruction = Tcgen05MmaInstruction(
             a_type=self.a_dtype,
@@ -482,6 +549,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         self.epilogue.shared_fc1_signal_early = not self.shared_fc2_claims
 
     def _validate_geometry(self) -> None:
+        if self.skip_topk_reduce_consumer_masks and not self.skip_topk_reduce:
+            raise ValueError("skip_topk_reduce_consumer_masks applies to skip_topk_reduce only.")
         if self.skip_topk_reduce and self.internode:
             raise ValueError("skip_topk_reduce does not expose internode partials.")
         if self.skip_topk_reduce and self.topk_reduce_persistent:
@@ -571,6 +640,25 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 raise ValueError("fallback cluster M must be a power of two no greater than 16.")
             if self.use_2cta_instrs and fallback_cluster_m % 2 != 0:
                 raise ValueError("Two-CTA MMA requires an even fallback cluster M.")
+
+    def _resolve_speculative_weight_prefetch(self) -> None:
+        """Enable the speculative first-wave prefetch where its byte arithmetic holds (one-round, NVFP4, K-major)."""
+        waves = _speculative_weight_prefetch_waves
+        if waves <= 0 or not self.one_round_dispatch or self.internode or self.fuse_shared:
+            return
+        if self.quant_kind != QuantKind.nvfp4 or self.a_major_mode != OperandMajorMode.K:
+            return
+        cta_tile_m = self.mma_tiler_mnk[0] // (2 if self.use_2cta_instrs else 1)
+        cluster_tile_m = cta_tile_m * self.cluster_shape_mn[0]
+        chunk = _SPECULATIVE_PREFETCH_CHUNK_BYTES
+        if (
+            self.intermediate_gateup_size % cluster_tile_m
+            or cta_tile_m % 128
+            or (cta_tile_m * self.hidden_size // 2) % chunk
+            or (cta_tile_m * self.hidden_size // self.sf_vec_size) % chunk
+        ):
+            return
+        self.speculative_prefetch_waves = waves
 
     def _resolve_schedule_hint(self) -> None:
         """Resolve a concrete grouped budget or safe phase-interleave prologue."""
@@ -692,6 +780,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         outside [0, expert_count), mask both partials and scores to zero before
         multiplying: zero times NaN or Inf is not zero. Caller scores are unchanged.
         Consume on the launch stream before reusing or releasing the workspace.
+        With skip_topk_reduce_consumer_masks the kernel does not clear the cells of those routes, so the consumer
+        must mask them (the cells hold stale data).
         """
         if not self.skip_topk_reduce:
             raise RuntimeError("skip_topk_reduce mode is not enabled")
@@ -705,6 +795,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             "dtype": "bfloat16",
             "alignment": self._device_workspace.byte_alignment(region),
             "apply_routing_weights": not self.apply_topk_at_fc1,
+            "num_experts": self.expert_count,
+            "consumer_masks": self.skip_topk_reduce_consumer_masks,
         }
 
     def skip_topk_reduce_region(self) -> dict:
@@ -755,13 +847,17 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             f"{'_weightevictfirst' if self._mainloop.weight_evict_first else ''}"
             f"{self._shared_name_suffix()}"
             f"{f'_oneround{self.one_round_cta_count}' if self.one_round_dispatch else ''}"
+            # The one-round router's tagged-word protocol (``_OneRoundRouter.tagged_routes``).
+            f"{'tagged' if getattr(getattr(self.token_comm, '_router', None), 'tagged_routes', False) else ''}"
             f"{'_tailpar' if self.token_comm.tail_parity else ''}"
+            f"{f'_specpf{self.speculative_prefetch_waves}' if self.speculative_prefetch_waves else ''}"
             # Empty for the NVLink-domain component: the internode=False kernel keeps main's name.
             + (f"_{self.token_comm.name_token}" if self.token_comm.name_token else "")
             + "_dlb_v1"
             # Off / SwiGLU keep the historical name so existing compiled-kernel caches stay valid.
             + ("_fc1actscale" if self.fc1_activation_per_token_scale else "")
             + (f"_act{self.gate_activation}" if self.gate_activation != "swiglu" else "")
+            + ("_consumermasks" if self.skip_topk_reduce_consumer_masks else "")
         )
 
     def _shared_name_suffix(self) -> str:
@@ -1089,8 +1185,10 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         self._device_workspace.assign_device_members(
             local_workspace, shared_workspace, read_epoch=False
         )
-        # Only external partial-output consumers need invalid rows cleared.
-        if cutlass.const_expr(not self.reduce_topk_in_kernel and self.skip_topk_reduce):
+        # Only external partial-output consumers need invalid rows cleared, unless they mask them themselves.
+        if cutlass.const_expr(
+            not self.reduce_topk_in_kernel and self.skip_topk_reduce and not self.skip_topk_reduce_consumer_masks
+        ):
             self._route_reset(
                 topk_indices,
                 self.token_comm.pre_reduced_activation_tensor(self._device_workspace),
@@ -1322,6 +1420,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             gin_dev_comm,
             gin_window,
             shared_window_offset,
+            fc1_weight.iterator.toint() if cutlass.const_expr(self.speculative_prefetch_waves > 0) else None,
+            fc1_weight_sf.iterator.toint() if cutlass.const_expr(self.speculative_prefetch_waves > 0) else None,
         )
         if cutlass.const_expr(self.mixed_cga_config.is_mixed):
             kernel.launch(
@@ -1425,6 +1525,46 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             "fc2_sfb": scale_factors(fc1_output_sf, Int32(rows), down),
         }
 
+    @cute.jit
+    def _speculative_weight_prefetch(self, weight_address: Int64, weight_sf_address: Int64, thread_idx: Int32) -> None:
+        """Epilogue warps, before the first accumulator: bulk-prefetch this CTA's share of the first waves' FC1
+        weights into L2 unless the routing is already known (see ``enable_speculative_weight_prefetch``)."""
+        block_x, block_y, block_z = cute.arch.block_idx()
+        grid_x, grid_y, _ = cute.arch.grid_dim()
+        cta = Int32(block_x) + Int32(grid_x) * (Int32(block_y) + Int32(grid_y) * Int32(block_z))
+        cta_count = Int32(self.mixed_cga_config.total_cta_cnt)
+        cta_tile_m = self.mma_tiler_mnk[0] // (2 if self.use_2cta_instrs else 1)
+        ctas_per_cluster_tile = self.cluster_shape_mn[0]
+        fc1_blocks = self.intermediate_gateup_size // (cta_tile_m * ctas_per_cluster_tile)
+        tile_bytes = cta_tile_m * self.hidden_size // 2
+        tile_sf_bytes = cta_tile_m * self.hidden_size // self.sf_vec_size
+        expert_bytes = self.intermediate_gateup_size * self.hidden_size // 2
+        expert_sf_bytes = self.intermediate_gateup_size * self.hidden_size // self.sf_vec_size
+        chunk = _SPECULATIVE_PREFETCH_CHUNK_BYTES
+        threads = len(self.epilogue_warp_ids) * 32
+        sizes_ready = self._device_workspace.ptr(self.token_comm._router.sizes_ready_region)
+        for wave in cutlass.range_constexpr(self.speculative_prefetch_waves):
+            slot = Int32(wave) * cta_count + cta
+            work = slot // Int32(ctas_per_cluster_tile)
+            expert = work // Int32(fc1_blocks)
+            cta_tile = (work - expert * Int32(fc1_blocks)) * Int32(ctas_per_cluster_tile) + (
+                slot - work * Int32(ctas_per_cluster_tile)
+            )
+            routed = cute.arch.load(sizes_ready, Int32, sem="relaxed", scope="gpu")
+            if expert < Int32(self.local_expert_count) and routed == Int32(0):
+                tile = weight_address + Int64(expert) * Int64(expert_bytes) + Int64(cta_tile) * Int64(tile_bytes)
+                tile_sf = (
+                    weight_sf_address + Int64(expert) * Int64(expert_sf_bytes) + Int64(cta_tile) * Int64(tile_sf_bytes)
+                )
+                for round_idx in cutlass.range_constexpr((tile_bytes // chunk + threads - 1) // threads):
+                    chunk_idx = Int32(round_idx * threads) + thread_idx
+                    if chunk_idx < Int32(tile_bytes // chunk):
+                        _bulk_prefetch_l2(tile + Int64(chunk_idx) * Int64(chunk), Int32(chunk))
+                for round_idx in cutlass.range_constexpr((tile_sf_bytes // chunk + threads - 1) // threads):
+                    chunk_idx = Int32(round_idx * threads) + thread_idx
+                    if chunk_idx < Int32(tile_sf_bytes // chunk):
+                        _bulk_prefetch_l2(tile_sf + Int64(chunk_idx) * Int64(chunk), Int32(chunk))
+
     @cute.kernel
     def _kernel(
         self,
@@ -1468,6 +1608,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         gin_dev_comm,
         gin_window,
         gin_shared_window_offset,  # Optional[Int64]: None without GIN resources
+        prefetch_fc1_weight_address,  # Optional[Int64]: None without the speculative weight prefetch
+        prefetch_fc1_weight_sf_address,  # Optional[Int64]
     ):
         """Compose TokenComm, Scheduler, Mainloop, and Epilogue."""
         # First statement on purpose: a by-value NCCL DevComm argument must be materialized where it
@@ -1766,6 +1908,10 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             tmem_allocator.allocate(self._mainloop.num_tmem_alloc_cols)
             tmem_allocator.wait_for_alloc()
             tmem_pointer = tmem_allocator.retrieve_ptr(self.acc_dtype)
+            if cutlass.const_expr(self.speculative_prefetch_waves > 0):
+                self._speculative_weight_prefetch(
+                    prefetch_fc1_weight_address, prefetch_fc1_weight_sf_address, thread_idx
+                )
             self.epilogue.run(
                 self._smem_workspace,
                 smem_base,

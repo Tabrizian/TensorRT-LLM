@@ -328,9 +328,12 @@ def route(
     sm_version: int = 100,
     det: bool = False,
     r_cap: int = 0,
+    split_rows: int = 32,
 ) -> dict[str, object]:
     """Select a kernel and launch resources from the shape and device properties; ``r_cap`` > 0
-    caps the streaming split's CTAs per row (a split of 2..8 takes the cluster family)."""
+    caps the streaming split's CTAs per row (a split of 2..8 takes the cluster family).
+    ``split_rows``: the largest batch whose streaming rows split over min(wave // b, n / 4096) CTAs
+    (32 by default; a caller may raise it, e.g. to wave // 4 for 4-CTA rows in one wave)."""
     if b < 1:
         raise RuntimeError(f"route requires b >= 1, got {b}")
     if num_sms < 1:
@@ -527,7 +530,7 @@ def route(
 
     # ====================== streaming / collect path ========================
     R = 1
-    if b <= 32:
+    if b <= split_rows:
         r1 = wave // b
         if r1 < 1:
             r1 = 1
@@ -901,6 +904,9 @@ def route_streaming(
     fp16: bool = False,
     *,
     wave_budget: int | None = None,
+    split_rows: int = 32,
+    u_ref_n: int = 0,
+    cluster_merge: int = 0,
 ) -> dict[str, object]:
     """route() restricted to its STREAMING half (main / clus) — the varlen
     capture policy: per-row kernels must be picked from the families that are
@@ -910,15 +916,22 @@ def route_streaming(
     force_main additionally skips the clus rounding, so the raw
     min(r1, r2) R matches the CUDA else-branch exactly. regsel: the rows read
     their survivors back from registers (BF16, see ``_regsel_rows``). fp16: FP16
-    logits (their K = 2048 rows take Hopper's 512-thread slab, see ``_wide_slab``)."""
+    logits (their K = 2048 rows take Hopper's 512-thread slab, see ``_wide_slab``). u_ref_n > 0: the one-wave
+    ("big") main slab sizes its unroll U (vectors per thread per pass, a compile-time unroll; any U is correct for
+    any row) for rows of min(n, u_ref_n) scores, at most 4, instead of for the envelope n: a varlen launch's envelope
+    is the engine's max_seq_len, and U = 8 sized for 1M-score rows leaves 7/8 of a CTA's threads idle on 100K
+    rows. cluster_merge > 1: a split row takes at most that many CTAs, one cluster per row, which merge their
+    survivors over DSMEM (``GvrMainKernel(cluster_merge=True)``; a cluster holds at most 16 CTAs)."""
     if b < 1:
         raise RuntimeError(f"route_streaming requires b >= 1, got {b}")
     wave = wave_sms(num_sms, sm_version) if wave_budget is None else wave_budget
     R = 1
-    if b <= 32:
+    if b <= split_rows:
         r1 = max(wave // b, 1)
         r2 = max(((n >> 2) + 1023) // 1024, 1)
         R = max(min(r1, r2), 1)
+        if cluster_merge > 1 and R > cluster_merge:
+            R = cluster_merge
     elif b <= wave // 2 and (n >> 2) >= 16384 and k <= 1024:
         R = 2
     useclus = False
@@ -1041,6 +1054,9 @@ def route_streaming(
     if big:
         per = q_ >> 10
         u_ = 8 if per >= 8 else (4 if per >= 4 else (2 if per >= 2 else 1))
+        if u_ref_n > 0:
+            per = ((min(n, u_ref_n) >> 2) + R - 1) // R >> 10
+            u_ = 4 if per >= 4 else (2 if per >= 2 else 1)
         return _main(1024, 1, u_, R > 1)
     if wide_slab:
         return _main(512, 2, 8, False)
@@ -2076,13 +2092,26 @@ def _varlen_cache_for(dtype: torch.dtype) -> dict:
 _WIDE_CTA_ROWS = (149, 296)
 
 
-def _varlen_key_flags(det: bool, wide_cta_rows: bool, pdl: bool = False, r_cap: int = 0) -> tuple:
+def _varlen_key_flags(
+    det: bool,
+    wide_cta_rows: bool,
+    pdl: bool = False,
+    r_cap: int = 0,
+    split_rows: int = 32,
+    u_ref_n: int = 0,
+    split_samples: int = 0,
+    cluster_merge: int = 0,
+) -> tuple:
     """``_VARLEN_CACHE`` key suffix of the opt-in launch flags (empty for the default launch)."""
     return (
         ((True,) if det else ())
         + (("wide_cta_rows",) if wide_cta_rows else ())
         + (("pdl",) if pdl else ())
         + ((("r_cap", r_cap),) if r_cap else ())
+        + ((("split_rows", split_rows),) if split_rows != 32 else ())
+        + ((("u_ref_n", u_ref_n),) if u_ref_n else ())
+        + ((("split_samples", split_samples),) if split_samples else ())
+        + ((("cluster_merge", cluster_merge),) if cluster_merge else ())
     )
 
 
@@ -2562,6 +2591,10 @@ def _varlen_launcher(
     wide_cta_rows: bool = False,
     pdl: bool = False,
     r_cap: int = 0,
+    split_rows: int = 32,
+    u_ref_n: int = 0,
+    split_samples: int = 0,
+    cluster_merge: int = 0,
 ) -> tuple:
     """Capture-time varlen plan + compiled launcher for one logits dtype.
 
@@ -2584,7 +2617,7 @@ def _varlen_launcher(
         key = (num_rows, npad, k, n_env, next_n, cr, device_index, profile)
     else:
         key = (num_rows, npad, k, n_env, next_n, cr, profile) + _varlen_key_flags(
-            det, wide_cta_rows, pdl, r_cap
+            det, wide_cta_rows, pdl, r_cap, split_rows, u_ref_n, split_samples, cluster_merge
         )
     cache = _varlen_cache_for(dtype)
     hit = cache.get(key)
@@ -2619,7 +2652,17 @@ def _varlen_launcher(
     if low:
         plan_free = _route_16bit(num_rows, n_route, npad, k, num_sms, sm_version, dtype=dtype)
     else:
-        plan_free = route(num_rows, n_route, npad, k, num_sms, sm_version, det=det, r_cap=r_cap)
+        plan_free = route(
+            num_rows,
+            n_route,
+            npad,
+            k,
+            num_sms,
+            sm_version,
+            det=det,
+            r_cap=r_cap,
+            split_rows=split_rows,
+        )
     if (
         dtype is torch.float16
         and k == 2048
@@ -3444,7 +3487,18 @@ def _varlen_launcher(
                 num_rows, n_route, npad, k, True, dtype, num_sms, sm_version
             )
         else:
-            plan = route_streaming(num_rows, n_route, npad, k, True, num_sms, sm_version)
+            plan = route_streaming(
+                num_rows,
+                n_route,
+                npad,
+                k,
+                True,
+                num_sms,
+                sm_version,
+                split_rows=split_rows,
+                u_ref_n=u_ref_n,
+                cluster_merge=min(int(cluster_merge), 16) if not det else 0,
+            )
         tpl = tuple(plan["tpl"])  # (BLK, U, MINB, SNB, KPT, SPLIT, TSHG)
         rt = plan["rt"]
         r_const = rt["R"]
@@ -3620,6 +3674,10 @@ def _varlen_launcher(
             and not (16000 < n_kernel <= 16500)
         ):
             aim_base = 7 * k // 4 if (n_env <= 16400 or 65536 < n_env <= 131100) else 2 * k
+        if r_const > 1 and split_samples > 0 and not low:
+            # Caller's sampling factor for split rows: more samples narrow the threshold estimate, so a row rarely
+            # keeps fewer than k survivors and re-streams (the selection is exact either way).
+            split_sfac = split_samples
         sfac = split_sfac if r_const > 1 else 64 if k >= 1024 else 32
         sd_en = 1 if k > 1024 and not big else 0
         if dtype is torch.float16:
@@ -3657,6 +3715,9 @@ def _varlen_launcher(
             ):
                 main_options["load_ahead"] = True
 
+        if not low and not det and cluster_merge > 1 and r_const > 1 and bool(tpl[5]):
+            # one cluster of r_const CTAs per split row, merging over DSMEM (route_streaming capped R)
+            main_options["cluster_merge"] = True
         # TSHG (tpl[6]) is dead under varlen; normalize it out of the compile key.
         fn = dev.get_compiled(
             tpl[:6] + (False,) + (next_n, cr_shift, r_const),
@@ -4230,6 +4291,10 @@ def run_varlen(
     pdl: bool = False,
     r_cap: int = 0,
     finalize: dict | None = None,
+    split_rows: int = 32,
+    u_ref_n: int = 0,
+    split_samples: int = 0,
+    cluster_merge: int = 0,
 ) -> None:
     """Run hint-free self-sampling Top-K with per-request device KV lengths.
 
@@ -4238,8 +4303,10 @@ def run_varlen(
     every row (requires deterministic). The default path is the original kernel, unchanged.
     ``wide_cta_rows=True`` opts non-split gvr_main plans of ``_WIDE_CTA_ROWS``-row batches into
     1,024-thread CTAs; Rubin retains the sampling slab for envelopes <= 16K at K <= 1,024.
-    FP32 only: ``pdl`` (see ``_varlen_launcher``), ``r_cap`` (see ``route``) and ``finalize``
-    (CSA2's paged finalize, run by a clus launch that then sets ``finalize["done"]``).
+    FP32 only: ``pdl`` (see ``_varlen_launcher``), ``r_cap`` and ``split_rows`` (see ``route``), ``u_ref_n``
+    (see ``route_streaming``), ``split_samples`` (the split main slab's sampling factor, 0 = the tuned default),
+    ``cluster_merge`` (> 1: split rows of at most that many CTAs, one cluster per row, merging over DSMEM) and
+    ``finalize`` (CSA2's paged finalize, run by a clus launch that then sets ``finalize["done"]``).
 
     Row semantics (mirror of ``heuristicTopKDecode.cu`` and the in-tree
     ``cute_dsl_gvr_topk_decode`` runner):
@@ -4396,9 +4463,13 @@ def run_varlen(
     det = _check_det_args(deterministic, sorting)
     pdl = bool(pdl) and not det
     r_cap = max(0, int(r_cap))
+    split_rows = int(split_rows)
+    u_ref_n = max(0, int(u_ref_n))
+    split_samples = max(0, int(split_samples))
+    cluster_merge = max(0, int(cluster_merge))
     profile = _device_profile_key(d)
     key = (num_rows, npad, k, n_env, nn, cr, profile) + _varlen_key_flags(
-        det, wide_cta_rows, pdl, r_cap
+        det, wide_cta_rows, pdl, r_cap, split_rows, u_ref_n, split_samples, cluster_merge
     )
     lc = _VARLEN_CACHE.get(key)
     if lc is None:
@@ -4420,6 +4491,10 @@ def run_varlen(
             wide_cta_rows=wide_cta_rows,
             pdl=pdl,
             r_cap=r_cap,
+            split_rows=split_rows,
+            u_ref_n=u_ref_n,
+            split_samples=split_samples,
+            cluster_merge=cluster_merge,
         )
     idx = indices
     if idx.shape[1] != k:
@@ -4788,12 +4863,16 @@ def varlen_ready(
     wide_cta_rows: bool = False,
     pdl: bool = False,
     r_cap: int = 0,
+    split_rows: int = 32,
+    u_ref_n: int = 0,
+    split_samples: int = 0,
+    cluster_merge: int = 0,
 ) -> bool:
     """True iff ``run_varlen(logits, kv_lens, indices, next_n, compress_ratio,
     max_seq_len=max_seq_len, deterministic=deterministic, wide_cta_rows=wide_cta_rows, pdl=pdl,
-    r_cap=r_cap)`` without a workspace would launch without compiling: the launcher key it looks
-    up (rows, row stride, k, envelope, next_n, compression, device profile, dtype, det,
-    wide_cta_rows, pdl, r_cap) is cached and the device's default workspace exists, so a caller
+    r_cap=r_cap, split_rows=split_rows)`` without a workspace would launch without compiling: the
+    launcher key it looks up (rows, row stride, k, envelope, next_n, compression, device profile,
+    dtype, det, wide_cta_rows, pdl, r_cap, split_rows) is cached and the device's default workspace exists, so a caller
     can route around the engine under CUDA graph capture. Host-only. Without ``max_seq_len``
     run_varlen reads ``kv_lens.max()`` on the host, so the answer is False."""
     if logits.dim() != 2 or indices.dim() != 2:
@@ -4817,7 +4896,14 @@ def varlen_ready(
         key = (num_rows, npad, k, n_env, nn, cr, d, profile)
     else:
         key = (num_rows, npad, k, n_env, nn, cr, profile) + _varlen_key_flags(
-            deterministic, wide_cta_rows, bool(pdl) and not deterministic, max(0, int(r_cap))
+            deterministic,
+            wide_cta_rows,
+            bool(pdl) and not deterministic,
+            max(0, int(r_cap)),
+            int(split_rows),
+            max(0, int(u_ref_n)),
+            max(0, int(split_samples)),
+            max(0, int(cluster_merge)),
         )
     return key in _varlen_cache_for(logits.dtype) and d in _ws_hot
 

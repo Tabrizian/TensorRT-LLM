@@ -99,6 +99,7 @@ from ....model_config import _DEEPSEEK_V4_ARCHITECTURES as _V4_ARCHITECTURES
 from ....model_config import _DEEPSEEK_V41_ARCHITECTURES as _V41_ARCHITECTURES
 from ....model_config import ModelConfig
 from ....utils import ActivationType, AuxStreamType, Fp4QuantizedTensor
+from .. import padding_rows
 from ..activation import (
     DEFAULT_MOE_ACTIVATION,
     ActivationParamShape,
@@ -137,6 +138,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
     from ....moe.kernels.blackwell.megamoe_stage_inputs import stage_megamoe_inputs
 
 __all__ = [
+    "DeferredTopkReduce",
     "MegaMoECuteDsl",
     "MegaMoeCuteDslUnavailable",
     "MegaMoECuteDslWeightView",
@@ -437,6 +439,22 @@ class _MegaMoeBuffers:
     topk_idx_local: torch.Tensor  # (max_T, top_k), int32 on Rubin, otherwise int64
 
 
+@dataclass(frozen=True)
+class DeferredTopkReduce:
+    """A launch whose top-k reduce is left to the caller (``defer_next_topk_reduce``).
+
+    The routed output is ``bf16(sum_k fp32(plane[t, k]) * w[t, k])``, summed in slot order from a
+    ``+0.0`` seed with FP32 FMAs, where a route outside ``[0, num_experts)`` contributes a zero cell
+    with a zero weight: the arithmetic of the standalone TopkReduce. Consume it on the launch stream
+    before the next MegaMoE launch of this bucket, which rewrites the plane and the routes.
+    """
+
+    plane: torch.Tensor  # (tokens, top_k, hidden) bf16 FC2 rows, a view of the symmetric workspace
+    topk_idx: torch.Tensor  # (tokens, top_k) the routes the kernel saw (int64 on SM100/SM103)
+    topk_weights: torch.Tensor  # (tokens, top_k) float32
+    num_experts: int
+
+
 # ---------------------------------------------------------------------------
 # Backend
 # ---------------------------------------------------------------------------
@@ -692,6 +710,11 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         )
         self._topk_idx_dtype = torch.int32 if get_sm_version() == 107 else torch.int64
         # The fused launch writes unpadded scale rows, so only shapes without SF padding fuse.
+        # Sigmoid top-k with one group (DeepSeek-V3 noaux_tc, GLM-5) fuses the same way with sigmoid scores once a
+        # model opts in (``enable_fused_sigmoid_route_quant``).
+        self._route_sigmoid = False
+        # Set by skip_padding_rows: the fused route+quant gives padding rows (padding_rows.bound) expert -1.
+        self._skip_padding_rows = False
         self._fuses_route_quant = (
             self.routing_method.sqrt_softplus_bias_selection
             and megamoe_activation_sf_bytes_per_row(self.hidden_size) == self.hidden_size // 16
@@ -757,6 +780,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         self._active_launch_max_tokens: Optional[int] = None
         # (bucket ids buffer, ids, weights, x, x_sf) written by the last fused route+quant launch.
         self._prestaged: Optional[Tuple[torch.Tensor, ...]] = None
+        # Token count of the next launch whose top-k reduce the caller runs (``defer_next_topk_reduce``).
+        self._defer_topk_reduce_tokens: Optional[int] = None
         # Expert -> slot table of a static placement (built in create_weights), with copies a
         # ``replica_slot_table``, and its slot -> expert assignments.
         self._slot_of_expert: Optional[torch.Tensor] = None
@@ -1501,13 +1526,15 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             x,
             self.fc31_input_scale,
             self.routing_method.top_k,
-            self.routing_method.routed_scaling_factor,
+            self._routed_scaling_factor(),
             torch.float32,
             staged=bucket,
             slot_of_expert=None if bucket is None else table,
             replicas=bucket is not None and self._replicated,
             counters=route_counters,
             mxfp8=None if shared_target is None else shared_target[1:],
+            sigmoid=self._route_sigmoid,
+            live_bound=self._padding_bound(),
         )
         if shared_target is not None:
             self._shared_quantized = (shared_target[0], x.shape[0])
@@ -1516,6 +1543,47 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         return MoEFusedRouteQuant(
             ids, weights, x_fp4, x_sf, routes_counted=route_counters is not None
         )
+
+    def enable_fused_sigmoid_route_quant(self) -> bool:
+        """Route sigmoid top-k with one group (DeepSeek-V3 noaux_tc, GLM-5) and quantize the input in one launch that
+        writes the launch bucket, as DeepSeek-V4's sqrt-softplus routing does; returns whether it applies. Call before
+        the first forward."""
+        if not getattr(self.routing_method, "sigmoid_bias_selection", False):
+            return False
+        if megamoe_activation_sf_bytes_per_row(self.hidden_size) != self.hidden_size // 16:
+            return False
+        self._route_sigmoid = True
+        self._fuses_route_quant = True
+        return True
+
+    def skip_padding_rows(self) -> bool:
+        """Route the attention-DP dummy and CUDA-graph padding rows to no expert in the fused route+quant
+        launch (``padding_rows``), so the dispatch drops them; returns whether it applies. The live rows'
+        routes are unchanged. Call after ``enable_fused_sigmoid_route_quant`` and before the first forward."""
+        if not (self._fuses_route_quant and self.ep_size > 1):
+            return False
+        padding_rows.request()
+        self._skip_padding_rows = True
+        return True
+
+    def _padding_bound(self) -> Optional[torch.Tensor]:
+        if not self._skip_padding_rows:
+            return None
+        bound = padding_rows.bound()
+        if bound is None and torch.cuda.is_current_stream_capturing():
+            logger.warning_once(
+                "[MegaMoECuteDsl] a CUDA graph was captured before the first live-row bound; its padding rows "
+                "keep their routes",
+                key="megamoe_padding_bound_missing",
+            )
+        return bound
+
+    def _routed_scaling_factor(self) -> float:
+        """The routing method's scale on the renormalized top-k weights (DeepSeek-V3's sits on its routing impl)."""
+        scale = getattr(self.routing_method, "routed_scaling_factor", None)
+        if scale is None:
+            scale = self.routing_method.routing_impl.routed_scaling_factor
+        return float(scale)
 
     def _route_quant_bucket(self, num_tokens: int, top_k: int, device, output_dtype):
         """The chosen launch bucket's (ids, weights, activation, scales) when the fused launch can
@@ -1727,6 +1795,28 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             output_dtype=output_dtype,
             replica_plan=replica_plan,
         )
+
+    def defer_next_topk_reduce(self, num_tokens: int) -> bool:
+        """Leave the top-k reduce of the next launch to the caller when it has ``num_tokens`` tokens.
+
+        That launch returns a :class:`DeferredTopkReduce` instead of the routed output. One launch
+        only, and only where the plane is the standalone reduce's input: multi-rank SM100/SM103, the
+        BF16 combine, the default tactic, no fused shared expert, no localized weights and no
+        per-layer replica plan; otherwise the launch returns the reduced output as before. Returns
+        whether the next launch may defer.
+        """
+        self._defer_topk_reduce_tokens = None
+        if not (
+            self.ep_size > 1
+            and get_sm_version() in (100, 103)
+            and self.combine_format == "bf16"
+            and self._shared_expert is None
+            and not self.tactic_autotune
+            and self._ugpu_weight_layout == "none"
+        ):
+            return False
+        self._defer_topk_reduce_tokens = int(num_tokens)
+        return True
 
     def _ensure_local_staging(self, *, top_k: int, hidden: int, device, output_dtype, max_T: int):
         """Allocate (and cache) the per-instance local staging tensors.
@@ -1990,7 +2080,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         launch_max_T: int,
         replica_plan=None,
         staged_inputs: bool = False,
-    ) -> torch.Tensor:
+        skip_topk_reduce: bool = False,
+    ) -> Union[torch.Tensor, DeferredTopkReduce]:
         """Launch the fused MegaMoE CuteDSL kernel and return its reduced output.
 
         Single-rank and multi-rank reach this point with identical kernel
@@ -2000,7 +2091,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         :func:`_as_fp8_sf` helpers (the kernel rejects raw uint8 byte
         tensors). ``staged_inputs`` states that activation, activation_sf,
         topk_idx and topk_weights are this bucket's launch buffers, whose cute
-        views the op may then reuse.
+        views the op may then reuse. ``skip_topk_reduce`` returns the unreduced
+        plane as a :class:`DeferredTopkReduce`.
         """
         # Hand the symmetric profiling scratch (or a deferred factory) to the
         # op for tuning-mode profiling launches; cleared in the ``finally`` so
@@ -2155,6 +2247,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 hot_expert_weight_ready_flags=helper_ready_flags,
                 hot_expert_weight_ready_generation=int(helper_ready_generation),
                 ugpu_weight_layout=self._ugpu_weight_layout,
+                **({"skip_topk_reduce": True} if skip_topk_reduce else {}),
             )
         finally:
             # Always clear: a raising op call must not leave the factory
@@ -2163,6 +2256,31 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             set_active_megamoe_profiling_scratch_factory(None)
             set_active_megamoe_cute_weight_cache(None)
             set_active_megamoe_cute_buffer_cache(None)
+        if skip_topk_reduce:
+            from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+                take_megamoe_skipped_topk_reduce_plane,
+            )
+
+            region = take_megamoe_skipped_topk_reduce_plane()
+            offset, nbytes, shape = region["byte_offset"], region["nbytes"], region["shape"]
+            if (
+                region["dtype"] != "bfloat16"
+                or not region["apply_routing_weights"]
+                or not region["consumer_masks"]
+                or shape[0] != launch_max_T
+                or tuple(region["stride"]) != (shape[1] * shape[2], shape[2], 1)
+                or offset + nbytes > shared_workspace.numel()
+            ):
+                raise RuntimeError(
+                    f"MegaMoE skipped top-k reduce plane is not the expected one: {region}"
+                )
+            plane = shared_workspace[offset : offset + nbytes].view(torch.bfloat16).view(shape)
+            return DeferredTopkReduce(
+                plane=plane[:num_tokens],
+                topk_idx=topk_idx[:num_tokens],
+                topk_weights=topk_weights[:num_tokens],
+                num_experts=int(region["num_experts"]),
+            )
         if num_tokens == 0:
             return torch.empty((0, hidden), dtype=output_dtype, device=combine_output.device)
         # The kernel already collapsed the top-k axis into the (T, 1, hidden)
@@ -2314,6 +2432,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # the full bucket.
         launch_max_T = self._select_launch_max_tokens(self._active_launch_max_tokens)
         self._active_launch_max_tokens = None
+        defer_tokens, self._defer_topk_reduce_tokens = self._defer_topk_reduce_tokens, None
         if num_tokens > launch_max_T:
             # By construction num_tokens <= max(all_rank_num_tokens) <=
             # launch_max_T; fail loudly rather than desync the barrier.
@@ -2438,6 +2557,12 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             replica_plan=replica_plan,
             # Direct routing inputs imply direct activation inputs.
             staged_inputs=not use_direct_inputs,
+            skip_topk_reduce=(
+                defer_tokens == num_tokens
+                and replica_plan is None
+                and not use_direct_routing_inputs
+                and not torch.compiler.is_compiling()
+            ),
         )
 
 

@@ -41,6 +41,7 @@ from .request_mapping import (
     _validate_media_placeholders,
     conversation_affinity_enabled,
     conversation_params_from_request,
+    kv_balanced_generation_only,
     media_capabilities_for_model,
     sampling_params_from_request,
 )
@@ -350,6 +351,11 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             trace_headers, target_dp_rank, affinity_headers = _metadata_from_context(context)
             conversation_params = conversation_params_from_request(request)
             disaggregated_params = disaggregated_params_from_request(request)
+            if target_dp_rank is not None and kv_balanced_generation_only(
+                self._llm, disaggregated_params
+            ):
+                # KV-balanced admission chooses the rank for generation-only requests.
+                target_dp_rank = None
             if request_metrics is not None:
                 request_metrics.begin(disaggregated_params)
             parent_affinity_id = validate_parent_affinity(

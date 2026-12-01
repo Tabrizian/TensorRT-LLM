@@ -29,7 +29,8 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager, ResourceManagerType)
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.checkpoint_format import CheckpointFormat
-from tensorrt_llm.llmapi.llm_args import (CapacitySchedulerPolicy,
+from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
+                                          CapacitySchedulerPolicy,
                                           ContextChunkingPolicy,
                                           ExecutorMemoryType,
                                           GuidedDecodingConfig, KvCacheConfig,
@@ -78,6 +79,10 @@ from .engine.runners.decoder.inputs import uses_full_generation_page_table
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .hang_diagnostics import monitor_executor_initialization
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from .kv_pool_adapter import configure as configure_kv_pool
+from .kv_pool_adapter import configured_role as configured_kv_pool_role
+from .kv_pool_adapter import kv_pool_enabled
+from .kv_pool_adapter import set_default_role as set_default_kv_pool_role
 from .model_engine import ModelEngine
 from .model_loader import ModelLoader, construct_checkpoint_loader
 from .py_executor import PyExecutor
@@ -359,6 +364,47 @@ def _flashinfer_one_engine_spec_supported(attn_backend: str,
     if spec_config.spec_dec_mode.is_dflash():
         return False
     return not should_use_separate_draft_kv_cache(spec_config)
+
+
+def _connector_runs_speculative_prefill_only(
+        spec_config: Optional[SpeculativeConfig], worker_cls: type,
+        scheduler_cls: Optional[type],
+        cache_transceiver_config: Optional[CacheTransceiverConfig],
+        use_kv_cache_manager_v2: bool | str) -> bool:
+    """Whether a KV connector may run next to this speculative decoding.
+
+    Rejected draft tokens shrink a request's page list underneath the
+    connector, which is why speculative decoding is refused next to one. A
+    context-only request on a disaggregated context server never rejects a
+    draft token, so the append-only page deltas the connector receives stay
+    valid there. One-model MTP and EAGLE3 keep their draft KV in the target
+    pool, which is registered with the connector. Generation work is refused
+    at admission and at the connector boundary
+    (`KvCacheConnectorManager.speculative_prefill_only`).
+
+    Args:
+        spec_config: The resolved speculative config, or None.
+        worker_cls: The connector worker class.
+        scheduler_cls: The connector scheduler class.
+        cache_transceiver_config: The cache transceiver config; a backend
+            marks a disaggregated server.
+        use_kv_cache_manager_v2: The tri-state
+            `kv_cache_config.use_kv_cache_manager_v2` (True, False or "auto").
+
+    Returns:
+        True when the connector runs in the speculative-prefill-only mode.
+    """
+    if use_kv_cache_manager_v2 is False:
+        # V1 never refused speculation next to a connector; keep it unchanged.
+        return False
+    if spec_config is None or (spec_config.max_draft_len or 0) <= 0:
+        return False
+    mode = spec_config.spec_dec_mode
+    if not (mode.is_mtp_one_model() or mode.is_eagle3_one_model()):
+        return False
+    return (is_disagg_enabled(cache_transceiver_config)
+            and KvCacheConnectorManager.declares_speculative_prefill(
+                worker_cls, scheduler_cls))
 
 
 ALLOW_UNCORRECTED_OVERLAP_SPEC_ENV_VAR = "TRTLLM_ALLOW_UNCORRECTED_OVERLAP_SPEC"
@@ -842,6 +888,23 @@ def _create_py_executor(
     garbage_collection_gen0_threshold = llm_args.garbage_collection_gen0_threshold
     lora_config = llm_args.lora_config
     kv_connector_config = llm_args.kv_connector_config
+    # The KV pool: the yaml gives the pool and this server's role, the role sets the rest. Must happen before the
+    # KV cache manager is built, which reads the pool settings.
+    kv_pool_config = getattr(llm_args, "kv_pool_config", None)
+    configure_kv_pool(kv_pool_config)
+    if kv_pool_config is not None and kv_pool_config.role == "context" and kv_connector_config is None:
+        from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig
+
+        # a context server takes the blocks of a prefix from where they are, through the connector
+        kv_connector_config = KvCacheConnectorConfig(connector="kv-pool")
+        llm_args.kv_connector_config = kv_connector_config
+    kv_pool_role = None
+    if kv_pool_enabled():
+        # Without a role from the yaml or the environment: the server with the pool's connector is a context
+        # server, any other server of the pool a generation server.
+        set_default_kv_pool_role("context" if uses_connector(
+            kv_connector_config, "kv-pool") else "generation")
+        kv_pool_role = configured_kv_pool_role()
 
     scheduler_config = llm_args.scheduler_config
     # Reserve paused-request headroom only when startup prerequisites allow it.
@@ -857,6 +920,35 @@ def _create_py_executor(
 
     assert llm_args.kv_cache_config, "Expect llm_args.kv_cache_config is not None"
     kv_cache_config = llm_args.kv_cache_config
+    if kv_pool_role is not None:
+        if kv_cache_config.use_kv_cache_manager_v2 is False:
+            raise ValueError("The unified KV pool requires KV cache manager V2")
+        if not llm_args.enable_attention_dp and llm_args.tensor_parallel_size > 1:
+            raise ValueError(
+                "Each rank in the unified pool must hold complete pages; use attention DP"
+            )
+        if kv_cache_config.host_cache_size:
+            raise ValueError(
+                "Set host_cache_size to 0 and allocate host memory through the unified KV pool"
+            )
+        if (kv_pool_role == "context") != uses_connector(
+                kv_connector_config, "kv-pool"):
+            raise ValueError(
+                "The kv-pool connector must be installed on context servers only"
+            )
+        if kv_pool_role == "generation" and kv_connector_config is not None:
+            raise ValueError(
+                "A generation server with the unified KV pool cannot attach a second connector"
+            )
+        kv_cache_config.use_kv_cache_manager_v2 = True
+        kv_cache_config.host_cache_size = 0
+    if kv_pool_role == "context":
+        # a context server commits what it computes and what it loads: its pool blocks are pages of its tree
+        kv_cache_config.enable_block_reuse = True
+    elif kv_pool_role == "generation":
+        # A generation server commits nothing: a request's own cache holds the blocks it received. Every
+        # millisecond of tree work on one rank would be added to the decode step of all ranks.
+        kv_cache_config.enable_block_reuse = False
     if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
         # Disable KV cache reuse for deterministic mode
         kv_cache_config.enable_block_reuse = False
@@ -1356,16 +1448,6 @@ def _create_py_executor(
         # manager that was actually built.
         v2_selection = kv_cache_config.use_kv_cache_manager_v2
 
-        # Rejected draft tokens shrink a request's page list, and the freed slot
-        # goes to whichever request allocates next. The connector is only told
-        # about pages appended since the last report, so it would keep
-        # addressing a slot another request now owns.
-        if (spec_config is not None and spec_config.max_draft_len > 0
-                and v2_selection is True):
-            raise NotImplementedError(
-                "KV connector is not supported with speculative decoding. "
-                "Disable speculative decoding to run a connector.")
-
         # V1 registers a single pool. V2 checks its resolved layer groups
         # during executor initialization.
         max_attention_window = kv_cache_config.max_attention_window
@@ -1397,6 +1479,26 @@ def _create_py_executor(
                     pp_size=mapping.pp_size,
                     cp_size=mapping.cp_size)
 
+            # Rejected draft tokens shrink a request's page list, and the freed
+            # slot goes to whichever request allocates next. The connector is
+            # only told about pages appended since the last report, so it would
+            # keep addressing a slot another request now owns. Context-only
+            # requests never reject a draft token, which is what the
+            # speculative-prefill-only mode relies on. Checked once the classes
+            # are resolved, since the mode depends on their declarations, and
+            # still before any connector instance exists.
+            speculative_prefill_only = _connector_runs_speculative_prefill_only(
+                spec_config, worker_cls, scheduler_cls,
+                cache_transceiver_config, v2_selection)
+            if (spec_config is not None and (spec_config.max_draft_len or 0) > 0
+                    and v2_selection is True and not speculative_prefill_only):
+                raise NotImplementedError(
+                    "KV connector is not supported with speculative decoding. "
+                    "One-model MTP or EAGLE3 is supported on a disaggregated "
+                    "context server when the connector scheduler and worker "
+                    "both declare supports_speculative_prefill=True. Otherwise "
+                    "disable speculative decoding to run a connector.")
+
             rank = tensorrt_llm.mpi_rank()
             # Some connector API implementations may need to establish out-of-band communication between the scheduler and workers.
             # In this case, the worker may be dependent on the scheduler, or vice-versa.
@@ -1423,7 +1525,18 @@ def _create_py_executor(
             kv_connector_manager = KvCacheConnectorManager(
                 connector_worker,
                 connector_scheduler,
-                enable_attention_dp=mapping.enable_attention_dp)
+                enable_attention_dp=mapping.enable_attention_dp,
+                speculative_prefill_only=speculative_prefill_only)
+            # Logged once the worker says whether it moves KV: a capacity-only
+            # role is never refused, which is the recommended generation-server
+            # setup and should not be told otherwise.
+            if (kv_connector_manager.speculative_prefill_only
+                    and not kv_connector_manager.capacity_only):
+                logger.info(
+                    "KV connector runs in speculative-prefill-only mode: "
+                    "requests that are not context-only are refused at "
+                    "admission. A disaggregated generation server should use "
+                    "a connector role that transfers no KV (capacity_only).")
 
         except Exception as e:
             logger.error(f"Error instantiating connector: {e}")
