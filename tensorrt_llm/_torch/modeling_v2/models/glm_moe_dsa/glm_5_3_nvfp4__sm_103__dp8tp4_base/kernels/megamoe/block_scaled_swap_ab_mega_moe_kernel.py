@@ -1,61 +1,107 @@
-# GLM-5.3 SM103 decode copy of tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/kernel_src/blackwell/inference/mega/block_scaled_swap_ab_mega_moe_kernel.py: that shared file keeps its own version; the changes this
+# GLM-5.3 SM103 decode copy of
+# tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/kernel_src/blackwell/inference/mega/block_scaled_swap_ab_mega_moe_kernel.py:  # noqa: E501
+# that shared file keeps its own version; the changes this
 # target's decode needs live in this copy (imports re-pointed at the other copies of this package).
 """Fused pull-dispatch MegaMoE kernel composition for Blackwell."""
 
 import hashlib
-
 from typing import ClassVar, Optional, Tuple
 
 import cuda.bindings.driver as cuda
-
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
-from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass._mlir.dialects import llvm
+from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cutlass_dsl import Boolean, Int32, Int64, dsl_user_op
 
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.api import ImplDesc, KernelClass, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
-from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.one_round_router import _OneRoundRouter
-from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.token_comm import TokenCommArgs, TokenCommNonDeterministic
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.cute_py_helpers import Tcgen05MmaInstruction, make_tcgen05_tmem_plan, tcgen05_block_scaled_acc_dtype
+from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.one_round_router import (  # noqa: E501
+    _OneRoundRouter,
+)
+from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.token_comm import (  # noqa: E501
+    TokenCommArgs,
+    TokenCommNonDeterministic,
+)
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.api import (
+    ImplDesc,
+    KernelClass,
+    OptionalRequirement,
+    ProblemDesc,
+    StaticOrRuntimeIntegerType,
+)
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.cute_py_helpers import (
+    Tcgen05MmaInstruction,
+    make_tcgen05_tmem_plan,
+    tcgen05_block_scaled_acc_dtype,
+)
 from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.device_workspace import DeviceWorkspace
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.dlb_expert_count import resolve_dlb_expert_counts
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.iket_compat import iket
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.megamoe_aot import make_megamoe_aot_callable
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.route_reset import ClearInvalidRoutes
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.smem_workspace import SmemWorkspace
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.topk_reduce import TopkReduce
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.utils import ceil_div, round_up
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.dlb_expert_count import (
+    resolve_dlb_expert_counts,
+)
 from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.helper_weight_ready_gate import (
     derive_helper_weight_ready_topology,
     make_helper_weight_ready_generation_gate,
 )
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.quant_def import CombineFormat, QuantKind
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.schedulers.base import WorkIdAcquisitionMode
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.schedulers.fc12_mapping import BlockPhase
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.iket_compat import iket
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.megamoe_aot import (
+    make_megamoe_aot_callable,
+)
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.route_reset import ClearInvalidRoutes
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.smem_workspace import SmemWorkspace
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.topk_reduce import TopkReduce
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.utils import ceil_div, round_up
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.blackwell.custom_mix_cga_helpers import (
+    TmaAtomOrPair,
+    pipeline_init_arrive_mixed_cga,
+    pipeline_init_wait_mixed_cga,
+)
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.blackwell.inference.mega.block_scaled_swap_ab_fc12_epilogue import (  # noqa: E501
+    GatedActEpilogueArgs,
+    SwapABGatedActEpilogue,
+)
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.blackwell.inference.mega.block_scaled_swap_ab_fc12_extension import (  # noqa: E501
+    BlockScaledSwapAbFc12Extension,
+)
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.blackwell.inference.mega.block_scaled_swap_ab_fc12_mainloop import (  # noqa: E501
+    BlockScaledSwapAbFc12Mainloop,
+)
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.schedulers.base import (
+    WorkIdAcquisitionMode,
+)
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.schedulers.fc12_mapping import (
+    BlockPhase,
+)
 from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.schedulers.fc12_scheduler import (
     BlackwellFusedFc12Scheduler,
     PhaseInterleavedFc12Scheduler,
     minimum_phase_interleave_hint,
 )
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.schedulers.non_clc_mixed_cga import NonClcMixedCgaConfig
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.schedulers.shared_fc12_scheduler import SharedExpertTileSchedule
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.blackwell.custom_mix_cga_helpers import TmaAtomOrPair, pipeline_init_arrive_mixed_cga, pipeline_init_wait_mixed_cga
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.blackwell.inference.mega.block_scaled_swap_ab_fc12_epilogue import GatedActEpilogueArgs, SwapABGatedActEpilogue
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.blackwell.inference.mega.block_scaled_swap_ab_fc12_extension import BlockScaledSwapAbFc12Extension
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.blackwell.inference.mega.block_scaled_swap_ab_fc12_mainloop import BlockScaledSwapAbFc12Mainloop
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.schedulers.non_clc_mixed_cga import (
+    NonClcMixedCgaConfig,
+)
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.schedulers.shared_fc12_scheduler import (
+    SharedExpertTileSchedule,
+)
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.quant_def import CombineFormat, QuantKind
 
 # ImplDesc keys of the internode component; a kernel with internode=False (the default) rejects them.
-_INTERNODE_IMPL_KEYS = ("enable_nccl_gin", "relay_warp_count", "fc2_done_release_scope", "router_pack_cta_count", "phase_stamps")
+_INTERNODE_IMPL_KEYS = (
+    "enable_nccl_gin",
+    "relay_warp_count",
+    "fc2_done_release_scope",
+    "router_pack_cta_count",
+    "phase_stamps",
+)
 
 
 def _internode_component():
     """The internode (GIN rail) component, imported only by a kernel that opts in: the NVLink-domain
     kernel never loads communication/internode or the NCCL device bindings it reaches."""
-    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.internode.token_comm_internode import TokenCommInternodeGin
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.internode.token_comm_internode import (
+        TokenCommInternodeGin,
+    )
 
     return TokenCommInternodeGin
 
@@ -112,6 +158,7 @@ def _bulk_prefetch_l2(address: Int64, byte_count: Int32, *, loc=None, ip=None) -
         loc=loc,
         ip=ip,
     )
+
 
 _aot_symbol_prefix = "blackwell_mega_moe_aot"
 
@@ -240,7 +287,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         self.topk_index_dtype = problem_desc["topk_index_dtype"]
         self.max_tokens_per_rank = problem_desc["max_tokens_per_rank"]
         self.apply_topk_at_fc1 = problem_desc["apply_topk_at_fc1"]
-        self.fc1_activation_per_token_scale = bool(problem_desc.get("fc1_activation_per_token_scale", False))
+        self.fc1_activation_per_token_scale = bool(
+            problem_desc.get("fc1_activation_per_token_scale", False)
+        )
         self.shared_intermediate_size = problem_desc.get("shared_intermediate_size")
         self.shared_gate_up_clamp = problem_desc.get("shared_gate_up_clamp")
         self.fuse_shared = self.shared_intermediate_size is not None
@@ -289,14 +338,18 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         self.token_back_mode = impl_desc["token_back_mode"]
         self.reduce_topk_in_kernel = impl_desc["reduce_topk_in_kernel"]
         self.skip_topk_reduce = impl_desc.get("skip_topk_reduce", False)
-        self.skip_topk_reduce_consumer_masks = bool(impl_desc.get("skip_topk_reduce_consumer_masks", False))
+        self.skip_topk_reduce_consumer_masks = bool(
+            impl_desc.get("skip_topk_reduce_consumer_masks", False)
+        )
         self.helper_expert_count = impl_desc.get("helper_expert_count", 0)
         if type(self.helper_expert_count) is not int or self.helper_expert_count < 0:
             raise ValueError("helper_expert_count must be a non-negative exact int")
         # Opt-in persistent scheduler for the separate top-k reduce.
         self.topk_reduce_persistent = bool(impl_desc.get("topk_reduce_persistent"))
         if self.topk_reduce_persistent and self.reduce_topk_in_kernel:
-            raise ValueError("topk_reduce_persistent applies to the separate top-k reduce; reduce_topk_in_kernel has none.")
+            raise ValueError(
+                "topk_reduce_persistent applies to the separate top-k reduce; reduce_topk_in_kernel has none."
+            )
 
         self.occupancy = 1
         self.architecture = "sm_100"
@@ -317,9 +370,13 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         # relay warps, main's compile-cache name; the internode keys must be absent. True selects
         # the internode_gin component (communication/internode/).
         self.internode = bool(impl_desc.get("internode", False))
-        self.token_comm_kind = impl_desc.get("token_comm_kind", "internode_gin" if self.internode else "nvlink")
+        self.token_comm_kind = impl_desc.get(
+            "token_comm_kind", "internode_gin" if self.internode else "nvlink"
+        )
         if self.token_comm_kind not in ("nvlink", "internode_gin"):
-            raise ValueError(f"token_comm_kind must be 'nvlink' or 'internode_gin', got {self.token_comm_kind!r}.")
+            raise ValueError(
+                f"token_comm_kind must be 'nvlink' or 'internode_gin', got {self.token_comm_kind!r}."
+            )
         if self.internode != (self.token_comm_kind == "internode_gin"):  # nosec B105
             raise ValueError(
                 "internode=True selects token_comm_kind='internode_gin' and internode=False (the default) "
@@ -329,7 +386,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             # Not supported in this copy: with more than one node the relay weights are zero when top-k
             # is applied after FC2, reuse_dispatch_warps and the in-kernel reduce drop the remote
             # partials, and the tail reset can race late fc2_done mirror increments.
-            raise NotImplementedError("internode=True is not supported by this MegaMoE kernel package.")
+            raise NotImplementedError(
+                "internode=True is not supported by this MegaMoE kernel package."
+            )
         if not self.internode:
             stray = [key for key in _INTERNODE_IMPL_KEYS if key in impl_desc]
             if impl_desc.get("ranks_per_node", self.world_size) != self.world_size:
@@ -351,7 +410,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         self.preferred_cluster_count = self.mixed_cga_config.preferred_cluster_count
         self.fallback_cluster_count = self.mixed_cga_config.fallback_cluster_count
         self.resolved_fallback_cluster_shape_mn = (
-            self.cluster_shape_mn if self.fallback_cluster_shape_mn is None else self.fallback_cluster_shape_mn
+            self.cluster_shape_mn
+            if self.fallback_cluster_shape_mn is None
+            else self.fallback_cluster_shape_mn
         )
         if self.launch_cluster_count != self.mixed_cga_config.launch_cluster_cnt_merge_as_preferred:
             raise ValueError(
@@ -367,7 +428,11 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             a_type=self.a_dtype,
             b_type=self.b_dtype,
             acc_type=self.acc_dtype,
-            instruction_mnk=(self.mma_tiler_mnk[0], self.mma_tiler_mnk[1], self.quant_kind.instruction_k("1x")),
+            instruction_mnk=(
+                self.mma_tiler_mnk[0],
+                self.mma_tiler_mnk[1],
+                self.quant_kind.instruction_k("1x"),
+            ),
             participates=mma_cta_count,
             sfa_type=self.sf_dtype,
             sfb_type=self.sf_dtype,
@@ -375,7 +440,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         )
         tmem_plan = make_tcgen05_tmem_plan(mma_instruction, self.architecture, self.mma_tiler_mnk)
         tokens_per_fc1_ready_slot = self.mma_tiler_mnk[1] * self.cluster_shape_mn[1]
-        hidden_per_fc2_cluster_tile = self.mma_tiler_mnk[0] // mma_cta_count * self.cluster_shape_mn[0]
+        hidden_per_fc2_cluster_tile = (
+            self.mma_tiler_mnk[0] // mma_cta_count * self.cluster_shape_mn[0]
+        )
         fc2_done_signals_per_token_tile = (
             ceil_div(self.hidden_size, hidden_per_fc2_cluster_tile)
             * self.cluster_shape_mn[0]
@@ -390,7 +457,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 "tokens_per_fc1_ready_slot": tokens_per_fc1_ready_slot,
                 "fc2_done_signals_per_token_tile": fc2_done_signals_per_token_tile,
                 "promised_launchable_sm_count": self.mixed_cga_config.total_cta_cnt,
-                "token_back_schedule_mode": ("atomic_counter" if self.work_id_mode == "atomic_counter" else "static"),
+                "token_back_schedule_mode": (
+                    "atomic_counter" if self.work_id_mode == "atomic_counter" else "static"
+                ),
                 "tail_parity": True,
                 "one_round_dispatch": self.one_round_dispatch,
                 "one_round_cta_count": self.one_round_cta_count,
@@ -398,9 +467,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         )
         # One assignment on purpose: tests/test_dlb_contracts.py executes the constructor's
         # self.token_comm binding in isolation, so the class choice cannot live in a local.
-        self.token_comm = (
-            _internode_component() if self.internode else TokenCommNonDeterministic
-        )(problem_desc, token_comm_impl_desc)
+        self.token_comm = (_internode_component() if self.internode else TokenCommNonDeterministic)(
+            problem_desc, token_comm_impl_desc
+        )
         # CTA layout: 12 warps, or 16 when warps 12-15 host standalone token-back or the
         # component's relay group. Both wide layouts use the standalone register budget
         # (4 x 256 + 12 x 64 registers per thread-slot fits the 64K register file).
@@ -408,7 +477,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         if self.relay_warp_count not in (0, 4):
             raise ValueError(f"relay_warp_count must be 0 or 4, got {self.relay_warp_count}.")
         if self.relay_warp_count > 0 and self.token_back_mode == "standalone_warps":  # nosec B105
-            raise ValueError("token_back_mode='standalone_warps' and a relay warp group both need warps 12-15.")
+            raise ValueError(
+                "token_back_mode='standalone_warps' and a relay warp group both need warps 12-15."
+            )
         if self.relay_warp_count > 0:
             # The internode combine gather also runs on the epilogue warps after their last tile.
             epilogue_workers = getattr(self.token_comm, "combine_epilogue_worker_warps", None)
@@ -451,7 +522,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             }
         )
         scheduler_type = (
-            BlackwellFusedFc12Scheduler if self.schedule_mode == "grouped" else PhaseInterleavedFc12Scheduler
+            BlackwellFusedFc12Scheduler
+            if self.schedule_mode == "grouped"
+            else PhaseInterleavedFc12Scheduler
         )
         self.scheduler = scheduler_type(fc12_problem_desc, resolved_impl_desc)
         self.epilogue = SwapABGatedActEpilogue(fc12_problem_desc, resolved_impl_desc)
@@ -464,11 +537,17 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         if self.epilogue.sf_vec_size != self.sf_vec_size:
             raise ValueError("Epilogue and Mainloop scale vector sizes must match.")
         self._device_workspace = self._build_device_workspace()
-        self._mainloop, self._smem_workspace = self._build_mainloop_and_smem(fc12_problem_desc, resolved_impl_desc)
+        self._mainloop, self._smem_workspace = self._build_mainloop_and_smem(
+            fc12_problem_desc, resolved_impl_desc
+        )
         self.masks_invalid_combine_slots = not self.reduce_topk_in_kernel and not self.internode
         # With relay tokens the reduce adds one returned BF16 node partial per remote node (I11).
         internode_reduce = (
-            (self.local_expert_count, self.token_comm.ranks_per_node, self.token_comm.relay_slot_count)
+            (
+                self.local_expert_count,
+                self.token_comm.ranks_per_node,
+                self.token_comm.relay_slot_count,
+            )
             if self.token_comm.relay_slot_count > 0
             else None
         )
@@ -485,10 +564,13 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             )
         )
         self._route_reset = ClearInvalidRoutes(
-            self.max_tokens_per_rank, self.topk, self.expert_count,
+            self.max_tokens_per_rank,
+            self.topk,
+            self.expert_count,
             self.hidden_size * self.combine_format.act_dtype.width // 8,
             self.token_comm.combine_sf_hidden_padded * self.combine_format.scale_dtype.width // 8
-            if self.combine_format.is_quantized else 0,
+            if self.combine_format.is_quantized
+            else 0,
         )
 
     # Kernel-argument order of the shared expert's TMA tensors, atoms and live token count.
@@ -557,8 +639,12 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             raise ValueError("skip_topk_reduce does not expose internode partials.")
         if self.skip_topk_reduce and self.topk_reduce_persistent:
             raise ValueError("skip_topk_reduce and topk_reduce_persistent are mutually exclusive.")
-        if self.skip_topk_reduce and (self.reduce_topk_in_kernel or self.combine_format.is_quantized):
-            raise ValueError("skip_topk_reduce requires BF16 combine and reduce_topk_in_kernel=False.")
+        if self.skip_topk_reduce and (
+            self.reduce_topk_in_kernel or self.combine_format.is_quantized
+        ):
+            raise ValueError(
+                "skip_topk_reduce requires BF16 combine and reduce_topk_in_kernel=False."
+            )
         static_expert_dimensions = (
             isinstance(self.expert_count, int),
             isinstance(self.intermediate_gateup_size, int),
@@ -567,7 +653,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         if any(static_expert_dimensions) and not all(static_expert_dimensions):
             raise ValueError("MegaMoE expert dimensions must be either all static or all runtime.")
         if not all(static_expert_dimensions):
-            raise NotImplementedError("The MegaMoE Kernel currently requires static expert dimensions.")
+            raise NotImplementedError(
+                "The MegaMoE Kernel currently requires static expert dimensions."
+            )
         if self.expert_count <= 0 or self.intermediate_gateup_size <= 0 or self.hidden_size <= 0:
             raise ValueError("MegaMoE expert dimensions must be positive.")
         if self.world_size <= 0 or self.expert_count % self.world_size != 0:
@@ -575,7 +663,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         if self.topk <= 0 or self.topk > self.expert_count:
             raise ValueError("topk must be positive and no greater than expert_count.")
         if self.topk_index_dtype not in (cutlass.Int32, cutlass.Int64):
-            raise ValueError(f"topk_index_dtype must be Int32 or Int64, got {self.topk_index_dtype}.")
+            raise ValueError(
+                f"topk_index_dtype must be Int32 or Int64, got {self.topk_index_dtype}."
+            )
         if self.reduce_topk_in_kernel and not self.apply_topk_at_fc1:
             raise ValueError("In-kernel top-k reduction requires apply_topk_at_fc1=True.")
         if self.intermediate_gateup_size % 2 != 0:
@@ -592,8 +682,12 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             raise ValueError(
                 f"schedule_policy mode must be 'grouped' or 'phase_interleave', got {self.schedule_mode!r}."
             )
-        if self.hint is not None and (isinstance(self.hint, bool) or not isinstance(self.hint, int) or self.hint <= 0):
-            raise ValueError(f"schedule_policy hint must be a positive Python int, got {self.hint!r}.")
+        if self.hint is not None and (
+            isinstance(self.hint, bool) or not isinstance(self.hint, int) or self.hint <= 0
+        ):
+            raise ValueError(
+                f"schedule_policy hint must be a positive Python int, got {self.hint!r}."
+            )
         if self.schedule_mode == "phase_interleave" and self.work_id_mode != "atomic_counter":
             raise ValueError("phase_interleave currently requires work_id_mode='atomic_counter'.")
         if len(self.epi_flag_batches) != 2:
@@ -627,7 +721,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         if mma_k % (self.sf_vec_size * 4) != 0:
             raise ValueError("mma_tiler K must be divisible by four scale-factor vectors.")
         if self.intermediate_gateup_size % (self.sf_vec_size * 4) != 0:
-            raise ValueError("The intermediate dimension must be divisible by four scale-factor vectors.")
+            raise ValueError(
+                "The intermediate dimension must be divisible by four scale-factor vectors."
+            )
         if cluster_n != 1:
             raise ValueError(f"The swap-AB FC12 path requires cluster N=1, got {cluster_n}.")
         if cluster_m <= 0 or cluster_m > 16 or cluster_m & (cluster_m - 1):
@@ -637,8 +733,14 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         if self.fallback_cluster_shape_mn is not None:
             fallback_cluster_m, fallback_cluster_n = self.fallback_cluster_shape_mn
             if fallback_cluster_n != 1:
-                raise ValueError(f"The swap-AB FC12 fallback path requires cluster N=1, got {fallback_cluster_n}.")
-            if fallback_cluster_m <= 0 or fallback_cluster_m > 16 or fallback_cluster_m & (fallback_cluster_m - 1):
+                raise ValueError(
+                    f"The swap-AB FC12 fallback path requires cluster N=1, got {fallback_cluster_n}."
+                )
+            if (
+                fallback_cluster_m <= 0
+                or fallback_cluster_m > 16
+                or fallback_cluster_m & (fallback_cluster_m - 1)
+            ):
                 raise ValueError("fallback cluster M must be a power of two no greater than 16.")
             if self.use_2cta_instrs and fallback_cluster_m % 2 != 0:
                 raise ValueError("Two-CTA MMA requires an even fallback cluster M.")
@@ -882,14 +984,20 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         from cutlass.cute.typing import AddressSpace, sym_int64
         from cutlass.cutlass_dsl import Int64
 
-        from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.nvlink_domain.symmetric_buffer import SymmetricBufferHost
+        from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.nvlink_domain.symmetric_buffer import (
+            SymmetricBufferHost,
+        )
 
         def fake_tensor(dtype, shape, stride_order, dynamic_axes, alignment):
             extents = tuple(
-                sym_int64(divisibility=math.gcd(int(extent), 128)) if axis in dynamic_axes else int(extent)
+                sym_int64(divisibility=math.gcd(int(extent), 128))
+                if axis in dynamic_axes
+                else int(extent)
                 for axis, extent in enumerate(shape)
             )
-            return make_fake_compact_tensor(dtype, extents, stride_order=stride_order, assumed_align=alignment)
+            return make_fake_compact_tensor(
+                dtype, extents, stride_order=stride_order, assumed_align=alignment
+            )
 
         tokens = self.max_tokens_per_rank
         hidden = self.hidden_size
@@ -898,14 +1006,20 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         experts = self.local_expert_count
         sf_vec_size = self.sf_vec_size
         # Weight SF is atom-swizzled and opaque, so its extent is whatever the caller staged, not a kernel choice.
-        fc1_weight_sf_columns = round_up(intermediate_gateup, 128) * round_up(hidden // sf_vec_size, 4)
-        fc2_weight_sf_columns = round_up(hidden, 128) * round_up(intermediate_downproj // sf_vec_size, 4)
+        fc1_weight_sf_columns = round_up(intermediate_gateup, 128) * round_up(
+            hidden // sf_vec_size, 4
+        )
+        fc2_weight_sf_columns = round_up(hidden, 128) * round_up(
+            intermediate_downproj // sf_vec_size, 4
+        )
         # TopkReduce and the in-kernel REDG both take their output dtype from this tensor.
         output_dtype = cutlass.BFloat16
 
         fake_arguments = dict(
             # Swap-AB puts the weights on the MMA A operand, so the token wire dtype is TokenComm's, not a_dtype.
-            activation=fake_tensor(self.token_comm.activation_dtype, (tokens, hidden), (1, 0), {0}, 16),
+            activation=fake_tensor(
+                self.token_comm.activation_dtype, (tokens, hidden), (1, 0), {0}, 16
+            ),
             activation_sf=fake_tensor(
                 self.token_comm.activation_sf_dtype,
                 (tokens, self.token_comm.activation_sf_hidden_padded),
@@ -915,10 +1029,18 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             ),
             topk_indices=fake_tensor(self.topk_index_dtype, (tokens, self.topk), (1, 0), {0}, 16),
             topk_scores=fake_tensor(cutlass.Float32, (tokens, self.topk), (1, 0), {0}, 4),
-            fc1_weight=fake_tensor(self.a_dtype, (experts, hidden, intermediate_gateup), (2, 0, 1), {0, 2}, 16),
-            fc1_weight_sf=fake_tensor(self.sf_dtype, (experts, fc1_weight_sf_columns), (1, 0), {0}, 16),
-            fc2_weight=fake_tensor(self.a_dtype, (experts, intermediate_downproj, hidden), (2, 0, 1), {0, 2}, 16),
-            fc2_weight_sf=fake_tensor(self.sf_dtype, (experts, fc2_weight_sf_columns), (1, 0), {0}, 16),
+            fc1_weight=fake_tensor(
+                self.a_dtype, (experts, hidden, intermediate_gateup), (2, 0, 1), {0, 2}, 16
+            ),
+            fc1_weight_sf=fake_tensor(
+                self.sf_dtype, (experts, fc1_weight_sf_columns), (1, 0), {0}, 16
+            ),
+            fc2_weight=fake_tensor(
+                self.a_dtype, (experts, intermediate_downproj, hidden), (2, 0, 1), {0, 2}, 16
+            ),
+            fc2_weight_sf=fake_tensor(
+                self.sf_dtype, (experts, fc2_weight_sf_columns), (1, 0), {0}, 16
+            ),
             output_activation=fake_tensor(output_dtype, (tokens, hidden), (1, 0), {0}, 16),
             # Opaque byte workspaces: a bare base pointer, like to_cute_ptr. The 128-byte promise matches the
             # alignment the registered regions assume, so the caller must hand over 128-byte-aligned bases.
@@ -962,11 +1084,15 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             shared_gateup = 2 * shared_down
             sf_columns = round_up(hidden // shared_kind.sf_vec_size, 4)
             fake_arguments.update(
-                shared_fc1_weight=fake_tensor(shared_kind.weight_dtype, (shared_gateup, hidden), (1, 0), set(), 16),
+                shared_fc1_weight=fake_tensor(
+                    shared_kind.weight_dtype, (shared_gateup, hidden), (1, 0), set(), 16
+                ),
                 shared_fc1_weight_sf=fake_tensor(
                     cutlass.Uint8, (round_up(shared_gateup, 128) * sf_columns,), (0,), set(), 16
                 ),
-                shared_fc2_weight=fake_tensor(shared_kind.weight_dtype, (hidden, shared_down), (1, 0), set(), 16),
+                shared_fc2_weight=fake_tensor(
+                    shared_kind.weight_dtype, (hidden, shared_down), (1, 0), set(), 16
+                ),
                 shared_fc2_weight_sf=fake_tensor(
                     cutlass.Uint8,
                     (round_up(hidden, 128) * round_up(shared_down // shared_kind.sf_vec_size, 4),),
@@ -974,7 +1100,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     set(),
                     16,
                 ),
-                shared_activation=fake_tensor(shared_kind.activation_dtype, (tokens, hidden), (1, 0), {0}, 16),
+                shared_activation=fake_tensor(
+                    shared_kind.activation_dtype, (tokens, hidden), (1, 0), {0}, 16
+                ),
                 shared_activation_sf=fake_tensor(
                     cutlass.Uint8, (self.shared_token_rows * sf_columns,), (0,), set(), 16
                 ),
@@ -983,7 +1111,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         if self.fc1_activation_per_token_scale:
             # Local (tokens,) fp32 read by the router on the source rank; only in the ABI when enabled.
             fake_arguments.update(
-                fc1_activation_per_token_scale=fake_tensor(cutlass.Float32, (tokens,), (0,), {0}, 4),
+                fc1_activation_per_token_scale=fake_tensor(
+                    cutlass.Float32, (tokens,), (0,), {0}, 4
+                ),
             )
 
         compiled = cute.compile[cute.EnableTVMFFI(True)](self, **fake_arguments)
@@ -1020,7 +1150,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         if mainloop_smem_budget_bytes <= 0:
             raise ValueError("Fixed kernel components leave no SMEM budget for the Mainloop.")
 
-        mainloop_impl_desc = ImplDesc({**resolved_impl_desc, "mainloop_smem_budget_bytes": mainloop_smem_budget_bytes})
+        mainloop_impl_desc = ImplDesc(
+            {**resolved_impl_desc, "mainloop_smem_budget_bytes": mainloop_smem_budget_bytes}
+        )
         mainloop = BlockScaledSwapAbFc12Mainloop(problem_desc, mainloop_impl_desc)
 
         mainloop.register_smem_regions(smem_workspace)
@@ -1057,7 +1189,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         hot_expert_weight_ready_generation: Optional[cutlass.Uint64] = None,
         gin_dev_comm=None,  # nccl.core.device.cute.DevComm; internode component with enable_nccl_gin only
         gin_window=None,  # nccl.core.device.cute.Window over the symmetric (LSA) workspace arena
-        gin_shared_window_offset: Optional[Int64] = None,  # byte offset of shared_workspace inside gin_window (None: 0)
+        gin_shared_window_offset: Optional[
+            Int64
+        ] = None,  # byte offset of shared_workspace inside gin_window (None: 0)
         # (tokens,) fp32, this rank's own tokens, plain local memory (the router reads it here and
         # pushes it to the pool). Required iff the descriptor enables fc1_activation_per_token_scale.
         # Last on purpose: the AOT kwargs wrapper right-aligns its None defaults, so appending keeps
@@ -1069,8 +1203,11 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         """Launch router, fused MegaMoE compute, and optional TopK reduce."""
         # One constexpr bool: the DSL preprocessor only treats a plain ``const_expr(...)`` test as
         # static, so a ``raise`` under ``const_expr(a) or const_expr(b)`` is rejected as an early exit.
-        gin_argument_mismatch: cutlass.Constexpr = ((gin_dev_comm is None) != (gin_window is None)) or (
-            (gin_dev_comm is not None and gin_window is not None) != self.token_comm.requires_gin_resources
+        gin_argument_mismatch: cutlass.Constexpr = (
+            (gin_dev_comm is None) != (gin_window is None)
+        ) or (
+            (gin_dev_comm is not None and gin_window is not None)
+            != self.token_comm.requires_gin_resources
         )
         if cutlass.const_expr(gin_argument_mismatch):
             raise ValueError(
@@ -1091,7 +1228,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         def rewrite_tensor_shape(tensor: cute.Tensor, shape: Tuple) -> cute.Tensor:
             return cute.make_tensor(tensor.iterator, cute.make_layout(shape, stride=tensor.stride))
 
-        if cutlass.const_expr(self.fc1_activation_per_token_scale != (fc1_activation_per_token_scale is not None)):
+        if cutlass.const_expr(
+            self.fc1_activation_per_token_scale != (fc1_activation_per_token_scale is not None)
+        ):
             raise ValueError(
                 "fc1_activation_per_token_scale must be passed iff the descriptor enables it "
                 f"(enabled={self.fc1_activation_per_token_scale})."
@@ -1109,7 +1248,11 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             # dynamic); a short tensor would otherwise read past its end silently.
             scale_rows = fc1_activation_per_token_scale.shape[0]
             token_rows = topk_indices.shape[0]
-            if cutlass.const_expr(isinstance(scale_rows, int) and isinstance(token_rows, int) and scale_rows < token_rows):
+            if cutlass.const_expr(
+                isinstance(scale_rows, int)
+                and isinstance(token_rows, int)
+                and scale_rows < token_rows
+            ):
                 raise ValueError(
                     f"fc1_activation_per_token_scale has {scale_rows} entries but topk_indices has {token_rows} rows."
                 )
@@ -1133,7 +1276,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             )
 
         if cutlass.const_expr(topk_indices.element_type is not self.topk_index_dtype):
-            raise TypeError(f"topk_indices must be the declared {self.topk_index_dtype}, got {topk_indices.dtype}.")
+            raise TypeError(
+                f"topk_indices must be the declared {self.topk_index_dtype}, got {topk_indices.dtype}."
+            )
         for operand_name, operand, expected_dtype in (
             ("activation", activation, self.b_dtype),
             ("activation_sf", activation_sf, self.sf_dtype),
@@ -1189,7 +1334,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         )
         # Only external partial-output consumers need invalid rows cleared, unless they mask them themselves.
         if cutlass.const_expr(
-            not self.reduce_topk_in_kernel and self.skip_topk_reduce and not self.skip_topk_reduce_consumer_masks
+            not self.reduce_topk_in_kernel
+            and self.skip_topk_reduce
+            and not self.skip_topk_reduce_consumer_masks
         ):
             self._route_reset(
                 topk_indices,
@@ -1250,16 +1397,23 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             ),
         )
         padded_intermediate_gateup = cute.round_up(intermediate_gateup, 128)
-        expected_fc1_weight_sf_columns = padded_intermediate_gateup * cute.round_up(hidden // sf_vec_size, 4)
+        expected_fc1_weight_sf_columns = padded_intermediate_gateup * cute.round_up(
+            hidden // sf_vec_size, 4
+        )
         if cutlass.const_expr(
-            isinstance(fc1_weight_sf.shape[1], int) and isinstance(expected_fc1_weight_sf_columns, int)
+            isinstance(fc1_weight_sf.shape[1], int)
+            and isinstance(expected_fc1_weight_sf_columns, int)
         ):
             if cutlass.const_expr(fc1_weight_sf.shape[1] != expected_fc1_weight_sf_columns):
                 raise ValueError("fc1_weight_sf has an incompatible column count.")
         fc1_sfa = cute.make_tensor(
             fc1_weight_sf.iterator,
             blockscaled_utils.tile_atom_to_shape_SF(
-                (cutlass.Int32(padded_intermediate_gateup), cutlass.Int32(padded_hidden), cutlass.Int32(experts)),
+                (
+                    cutlass.Int32(padded_intermediate_gateup),
+                    cutlass.Int32(padded_hidden),
+                    cutlass.Int32(experts),
+                ),
                 sf_vec_size,
             ),
         )
@@ -1277,21 +1431,31 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         padded_fc2_intermediate = cute.round_up(intermediate_fc2, sf_vec_size * 4)
         expected_fc2_weight_sf_columns = padded_fc2_hidden * padded_fc2_intermediate // sf_vec_size
         if cutlass.const_expr(
-            isinstance(fc2_weight_sf.shape[1], int) and isinstance(expected_fc2_weight_sf_columns, int)
+            isinstance(fc2_weight_sf.shape[1], int)
+            and isinstance(expected_fc2_weight_sf_columns, int)
         ):
             if cutlass.const_expr(fc2_weight_sf.shape[1] != expected_fc2_weight_sf_columns):
                 raise ValueError("fc2_weight_sf has an incompatible column count.")
         fc2_sfa = cute.make_tensor(
             fc2_weight_sf.iterator,
             blockscaled_utils.tile_atom_to_shape_SF(
-                (cutlass.Int32(padded_fc2_hidden), cutlass.Int32(padded_fc2_intermediate), cutlass.Int32(experts_fc2)),
+                (
+                    cutlass.Int32(padded_fc2_hidden),
+                    cutlass.Int32(padded_fc2_intermediate),
+                    cutlass.Int32(experts_fc2),
+                ),
                 sf_vec_size,
             ),
         )
         fc2_sfb = cute.make_tensor(
             fc1_output_sf.iterator,
             blockscaled_utils.tile_atom_to_shape_SF(
-                (fc1_output_sf.shape[0], cutlass.Int32(fc1_output_sf.shape[1] * sf_vec_size), singleton), sf_vec_size
+                (
+                    fc1_output_sf.shape[0],
+                    cutlass.Int32(fc1_output_sf.shape[1] * sf_vec_size),
+                    singleton,
+                ),
+                sf_vec_size,
             ),
         )
         if cutlass.const_expr(self.reduce_topk_in_kernel):
@@ -1299,13 +1463,21 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 output_activation.iterator,
                 cute.make_layout(
                     (self.max_tokens_per_rank, 1, hidden),
-                    stride=(output_activation.stride[0], output_activation.stride[0], output_activation.stride[1]),
+                    stride=(
+                        output_activation.stride[0],
+                        output_activation.stride[0],
+                        output_activation.stride[1],
+                    ),
                 ),
             )
             pre_reduced_activation_sf = None
         else:
-            pre_reduced_activation = self.token_comm.pre_reduced_activation_tensor(self._device_workspace)
-            pre_reduced_activation_sf = self.token_comm.pre_reduced_activation_sf_tensor(self._device_workspace)
+            pre_reduced_activation = self.token_comm.pre_reduced_activation_tensor(
+                self._device_workspace
+            )
+            pre_reduced_activation_sf = self.token_comm.pre_reduced_activation_sf_tensor(
+                self._device_workspace
+            )
         # Internode combine inputs of TopkReduce, resolved while the workspace members are bound.
         combine_landing = self.token_comm.combine_landing_tensor(self._device_workspace)
         combine_message_index = self.token_comm.message_index_tensor(self._device_workspace)
@@ -1325,7 +1497,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             fc2_output = self.token_comm.fc2_activation_tensor(self._device_workspace)
         else:
             fc2_output = rewrite_tensor_shape(
-                pre_reduced_activation, (pre_reduced_activation.shape[0], pre_reduced_activation.shape[1], hidden)
+                pre_reduced_activation,
+                (pre_reduced_activation.shape[0], pre_reduced_activation.shape[1], hidden),
             )
         fc2_output_sf = self.token_comm.fc2_activation_sf_tensor(self._device_workspace)
 
@@ -1422,8 +1595,12 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             gin_dev_comm,
             gin_window,
             shared_window_offset,
-            fc1_weight.iterator.toint() if cutlass.const_expr(self.speculative_prefetch_waves > 0) else None,
-            fc1_weight_sf.iterator.toint() if cutlass.const_expr(self.speculative_prefetch_waves > 0) else None,
+            fc1_weight.iterator.toint()
+            if cutlass.const_expr(self.speculative_prefetch_waves > 0)
+            else None,
+            fc1_weight_sf.iterator.toint()
+            if cutlass.const_expr(self.speculative_prefetch_waves > 0)
+            else None,
         )
         if cutlass.const_expr(self.mixed_cga_config.is_mixed):
             kernel.launch(
@@ -1445,7 +1622,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 use_pdl=self.use_pdl,
             )
         if cutlass.const_expr(self.topk_reduce_persistent != (num_valid_tokens is not None)):
-            raise ValueError("num_valid_tokens is required exactly when topk_reduce_persistent=True.")
+            raise ValueError(
+                "num_valid_tokens is required exactly when topk_reduce_persistent=True."
+            )
         if cutlass.const_expr(not self.reduce_topk_in_kernel and not self.skip_topk_reduce):
             reduce_scores = None if cutlass.const_expr(self.apply_topk_at_fc1) else topk_scores
             extra_term = None
@@ -1528,7 +1707,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         }
 
     @cute.jit
-    def _speculative_weight_prefetch(self, weight_address: Int64, weight_sf_address: Int64, thread_idx: Int32) -> None:
+    def _speculative_weight_prefetch(
+        self, weight_address: Int64, weight_sf_address: Int64, thread_idx: Int32
+    ) -> None:
         """Epilogue warps, before the first accumulator: bulk-prefetch this CTA's share of the first waves' FC1
         weights into L2 unless the routing is already known (see ``enable_speculative_weight_prefetch``)."""
         block_x, block_y, block_z = cute.arch.block_idx()
@@ -1554,15 +1735,25 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             )
             routed = cute.arch.load(sizes_ready, Int32, sem="relaxed", scope="gpu")
             if expert < Int32(self.local_expert_count) and routed == Int32(0):
-                tile = weight_address + Int64(expert) * Int64(expert_bytes) + Int64(cta_tile) * Int64(tile_bytes)
-                tile_sf = (
-                    weight_sf_address + Int64(expert) * Int64(expert_sf_bytes) + Int64(cta_tile) * Int64(tile_sf_bytes)
+                tile = (
+                    weight_address
+                    + Int64(expert) * Int64(expert_bytes)
+                    + Int64(cta_tile) * Int64(tile_bytes)
                 )
-                for round_idx in cutlass.range_constexpr((tile_bytes // chunk + threads - 1) // threads):
+                tile_sf = (
+                    weight_sf_address
+                    + Int64(expert) * Int64(expert_sf_bytes)
+                    + Int64(cta_tile) * Int64(tile_sf_bytes)
+                )
+                for round_idx in cutlass.range_constexpr(
+                    (tile_bytes // chunk + threads - 1) // threads
+                ):
                     chunk_idx = Int32(round_idx * threads) + thread_idx
                     if chunk_idx < Int32(tile_bytes // chunk):
                         _bulk_prefetch_l2(tile + Int64(chunk_idx) * Int64(chunk), Int32(chunk))
-                for round_idx in cutlass.range_constexpr((tile_sf_bytes // chunk + threads - 1) // threads):
+                for round_idx in cutlass.range_constexpr(
+                    (tile_sf_bytes // chunk + threads - 1) // threads
+                ):
                     chunk_idx = Int32(round_idx * threads) + thread_idx
                     if chunk_idx < Int32(tile_sf_bytes // chunk):
                         _bulk_prefetch_l2(tile_sf + Int64(chunk_idx) * Int64(chunk), Int32(chunk))
@@ -1636,7 +1827,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         fc1_output_sf = cute.make_tensor(
             fc1_output_sf_storage.iterator,
             blockscaled_utils.tile_atom_to_shape_SF(
-                (fc1_output_sf_storage.shape[0], intermediate_gateup // 2, cutlass.Int32(1)), self.epilogue.sf_vec_size
+                (fc1_output_sf_storage.shape[0], intermediate_gateup // 2, cutlass.Int32(1)),
+                self.epilogue.sf_vec_size,
             ),
         )
         shared = None
@@ -1691,7 +1883,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         is_fallback_cluster = Boolean(False)
         if cutlass.const_expr(self.mixed_cga_config.is_mixed):
             active_cluster_m, _, _ = cute.arch.block_in_cluster_dim()
-            is_fallback_cluster = active_cluster_m == Int32(self.resolved_fallback_cluster_shape_mn[0])
+            is_fallback_cluster = active_cluster_m == Int32(
+                self.resolved_fallback_cluster_shape_mn[0]
+            )
         cta_rank_in_cluster = cute.arch.block_idx_in_cluster()
         cta_coord_in_cluster = (cta_rank_in_cluster, Int32(0), Int32(0))
         linear_cta_idx = block_idx[0] + block_idx[2] * Int32(self.cluster_shape_mn[0])
@@ -1712,11 +1906,18 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         token_src_metadata = self.token_comm.token_src_metadata_tensor(self._device_workspace)
         fc2_done_counter = self.token_comm.fc2_done_counter_tensor(self._device_workspace)
         pool_topk_scores = self.token_comm.fc1_topk_scores_tensor(self._device_workspace)
-        pool_activation_scales = self.token_comm.fc1_activation_per_token_scales_tensor(self._device_workspace)
+        pool_activation_scales = self.token_comm.fc1_activation_per_token_scales_tensor(
+            self._device_workspace
+        )
 
         # Bind the active cluster before deriving the AB pipeline arrival count.
         self._mainloop.assign_device_members(
-            self._smem_workspace, smem_base, cta_coord_in_cluster, is_fallback_cluster, hidden, intermediate_gateup
+            self._smem_workspace,
+            smem_base,
+            cta_coord_in_cluster,
+            is_fallback_cluster,
+            hidden,
+            intermediate_gateup,
         )
         ab_pipeline = self._mainloop.create_ab_pipeline(self._smem_workspace, smem_base)
         tma_a_pipeline_state = pipeline.make_pipeline_state(
@@ -1744,7 +1945,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         )
         scheduler = self.scheduler
 
-        fc2_spin_threshold = (intermediate_gateup + self._mainloop.cta_tile_m - 1) // self._mainloop.cta_tile_m
+        fc2_spin_threshold = (
+            intermediate_gateup + self._mainloop.cta_tile_m - 1
+        ) // self._mainloop.cta_tile_m
         helper_weight_ready_gate = None
         if cutlass.const_expr(self.helper_expert_count > 0):
             helper_weight_ready_gate = make_helper_weight_ready_generation_gate(
@@ -1758,7 +1961,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             sf_vec_size=self.sf_vec_size,
             fc1_done_counter_pointer=fc1_done_counter.iterator,
             fc2_spin_threshold=fc2_spin_threshold,
-            fc1_ready_counter_pointer=self.token_comm.fc1_ready_counter_pointer(self._device_workspace),
+            fc1_ready_counter_pointer=self.token_comm.fc1_ready_counter_pointer(
+                self._device_workspace
+            ),
         )
         optional_epilogue_args = GatedActEpilogueArgs(
             fc1_alpha=fc1_alpha,
@@ -1769,13 +1974,20 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         )
 
         pipeline_init_arrive_mixed_cga(
-            self.cluster_shape_mn, self.resolved_fallback_cluster_shape_mn, is_fallback_cluster, is_relaxed=True
+            self.cluster_shape_mn,
+            self.resolved_fallback_cluster_shape_mn,
+            is_fallback_cluster,
+            is_relaxed=True,
         )
         pipeline_init_wait_mixed_cga(
             self.cluster_shape_mn, self.resolved_fallback_cluster_shape_mn, is_fallback_cluster
         )
-        finalize_barrier_thread_count = 12 * 32 if self.token_back_mode == "standalone_warps" else 8 * 32  # nosec B105
-        finalize_barrier = pipeline.NamedBarrier(barrier_id=13, num_threads=finalize_barrier_thread_count)
+        finalize_barrier_thread_count = (
+            12 * 32 if self.token_back_mode == "standalone_warps" else 8 * 32
+        )  # nosec B105
+        finalize_barrier = pipeline.NamedBarrier(
+            barrier_id=13, num_threads=finalize_barrier_thread_count
+        )
 
         if warp_idx == self.scheduler_warp_id:
             cute.arch.warpgroup_reg_dealloc(self.scheduler_register_count)
@@ -1815,8 +2027,10 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 iket.range_push("scheduler.publish_work")
                 prepared_tile = kernel_extension.prepare_work_tile(work_tile)
                 if cutlass.const_expr(helper_weight_ready_gate is not None):
-                    helper_ready_latched = helper_weight_ready_gate.wait_before_first_helper_publish(
-                        prepared_tile.expert_idx, helper_ready_latched
+                    helper_ready_latched = (
+                        helper_weight_ready_gate.wait_before_first_helper_publish(
+                            prepared_tile.expert_idx, helper_ready_latched
+                        )
                     )
                 scheduler.publish_work(prepared_tile)
                 iket.range_pop()
@@ -1939,7 +2153,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 shared_args if cutlass.const_expr(self.fuse_shared) else None,
             )
             tmem_allocator.relinquish_alloc_permit()
-            tmem_allocator.free(tmem_allocator.retrieve_ptr(self.acc_dtype), self._mainloop.num_tmem_alloc_cols)
+            tmem_allocator.free(
+                tmem_allocator.retrieve_ptr(self.acc_dtype), self._mainloop.num_tmem_alloc_cols
+            )
             iket.range_pop()
             # Internode combine: the epilogue warps join the relay warps' gather after their last tile.
             self.token_comm.epilogue_tail_body(self._smem_workspace, smem_base, warp_idx)
@@ -1952,7 +2168,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 self.token_comm.token_in(self._smem_workspace, smem_base)
                 iket.range_pop()
                 if cutlass.const_expr(
-                    self.token_comm.token_back_enabled and self.token_back_mode != "standalone_warps"  # nosec B105
+                    self.token_comm.token_back_enabled
+                    and self.token_back_mode != "standalone_warps"  # nosec B105
                 ):
                     iket.range_push("mega.token_back")
                     self.token_comm.token_back(self._smem_workspace, smem_base)

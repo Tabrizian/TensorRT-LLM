@@ -105,7 +105,9 @@ def _st_global_e4m3(addr: Int64, x: Float32, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _st_global_e4m3x4(addr: Int64, q0: Float32, q1: Float32, q2: Float32, q3: Float32, *, loc=None, ip=None):
+def _st_global_e4m3x4(
+    addr: Int64, q0: Float32, q1: Float32, q2: Float32, q3: Float32, *, loc=None, ip=None
+):
     """``e4m3_satfinite_rn`` of four values as four consecutive bytes at ``addr`` (4-byte aligned)."""
     _asm(
         None,
@@ -154,14 +156,28 @@ def _ld_global_bf16_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
 @dsl_user_op
 def _ld_global_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
     return Float32(
-        _asm(T.f32(), [Int64(addr).ir_value(loc=loc, ip=ip)], "ld.global.f32 $0, [$1];", "=f,l", loc=loc, ip=ip)
+        _asm(
+            T.f32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.f32 $0, [$1];",
+            "=f,l",
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
 @dsl_user_op
 def _ld_global_s64(addr: Int64, *, loc=None, ip=None) -> Int64:
     return Int64(
-        _asm(T.i64(), [Int64(addr).ir_value(loc=loc, ip=ip)], "ld.global.b64 $0, [$1];", "=l,l", loc=loc, ip=ip)
+        _asm(
+            T.i64(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.b64 $0, [$1];",
+            "=l,l",
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
@@ -177,7 +193,9 @@ def _cp_async_wait_group(n: int, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _bulk_push(dst: Int32, mbar: Int32, src: Int32, rank: Int32, nbytes: Int32, *, loc=None, ip=None):
+def _bulk_push(
+    dst: Int32, mbar: Int32, src: Int32, rank: Int32, nbytes: Int32, *, loc=None, ip=None
+):
     """cp.async.bulk of ``nbytes`` from this CTA's shared memory ``src`` to ``dst`` in cluster CTA ``rank``, completing
     transaction bytes on that CTA's mbarrier ``mbar`` (``dst`` / ``mbar`` are this CTA's offsets, mapped)."""
     _asm(
@@ -280,14 +298,17 @@ class IdxQKernel:
         #  - loader: a fixed per-thread row / column map (no division, compile-time offsets), padding rows skipped
         #    (their accumulator columns are never read), one cp.async group + mbarrier per group of chunks, so the MMA
         #    starts on the first group;
-        #  - push: partials staged by owner in the A ring (every MMA has read it by accf), one bulk DSMEM copy per owner;
+        #  - push: partials staged by owner in the A ring (every MMA has read it by accf), one bulk DSMEM copy per
+        #    owner;
         #  - quantization: a warp's rows interleaved (independent butterflies).
         self.v2 = v2
         self.n_bgroups = min(self.kc_max, 8) if v2 else 1
         self.cpg = self.kc_max // self.n_bgroups
         assert self.kc_max % self.n_bgroups == 0
         if v2 and self.push:
-            assert stages * CHUNK_BYTES >= self.C * self.own_max * TILE_M * 4, "v2 push stages in the A ring"
+            assert stages * CHUNK_BYTES >= self.C * self.own_max * TILE_M * 4, (
+                "v2 push stages in the A ring"
+            )
 
     @staticmethod
     def smem_estimate(n_mma: int, cluster_k: int, stages: int) -> int:
@@ -309,9 +330,15 @@ class IdxQKernel:
             (TILE_M, self.n_mma),
         )
         self.mma_tiler = (TILE_M, self.n_mma, KC)
-        self.cluster_layout_vmnk = cute.tiled_divide(cute.make_layout((1, 1, 1)), (self.tiled_mma.thr_id.shape,))
-        self.a_layout = sm100_utils.make_smem_layout_a(self.tiled_mma, self.mma_tiler, BFloat16, self.a_stages)
-        self.b_layout = sm100_utils.make_smem_layout_b(self.tiled_mma, self.mma_tiler, BFloat16, self.b_stages)
+        self.cluster_layout_vmnk = cute.tiled_divide(
+            cute.make_layout((1, 1, 1)), (self.tiled_mma.thr_id.shape,)
+        )
+        self.a_layout = sm100_utils.make_smem_layout_a(
+            self.tiled_mma, self.mma_tiler, BFloat16, self.a_stages
+        )
+        self.b_layout = sm100_utils.make_smem_layout_b(
+            self.tiled_mma, self.mma_tiler, BFloat16, self.b_stages
+        )
 
     @cute.jit
     def run(
@@ -349,8 +376,12 @@ class IdxQKernel:
             tmem_holding: cutlass.Int32
             tp: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, self.own_max * TILE_M], 16]
             mbox: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, self.mbox_floats], 16]
-            sA: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(self.a_layout.outer)], 1024]
-            sB: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(self.b_layout.outer)], 1024]
+            sA: cute.struct.Align[
+                cute.struct.MemRange[BFloat16, cute.cosize(self.a_layout.outer)], 1024
+            ]
+            sB: cute.struct.Align[
+                cute.struct.MemRange[BFloat16, cute.cosize(self.b_layout.outer)], 1024
+            ]
 
         self.shared_storage = SharedStorage
         self.kernel(
@@ -384,7 +415,9 @@ class IdxQKernel:
 
     # ------------------------------------------------------------------------------------------------------------
     @cute.jit
-    def _load_b(self, sb: Int32, x_addr: Int64, ldx: Int32, rows: Int32, kc0: Int32, nkc: Int32, tidx: Int32):
+    def _load_b(
+        self, sb: Int32, x_addr: Int64, ldx: Int32, rows: Int32, kc0: Int32, nkc: Int32, tidx: Int32
+    ):
         """Activation chunks ``[kc0, kc0 + nkc)`` of ``rows`` rows into the B stages at ``sb`` with ``cp.async.cg``
         (K-major, 128-byte swizzle; rows >= R zero-filled), all in flight, then waited for (Q-P2's loader)."""
         n_mma = self.n_mma
@@ -414,7 +447,13 @@ class IdxQKernel:
         ptx.cp_async_wait_all()
 
     def _copy(self, atom, tg, ts, tile, kchunk, stage, bar):
-        cute.copy(atom, tg[(None, tile, kchunk)], ts[(None, stage)], tma_bar_ptr=bar, cache_policy=Int64(L2_EVICT_FIRST))
+        cute.copy(
+            atom,
+            tg[(None, tile, kchunk)],
+            ts[(None, stage)],
+            tma_bar_ptr=bar,
+            cache_policy=Int64(L2_EVICT_FIRST),
+        )
 
     # ------------------------------------------------------------------------------------------------------------
     @cute.kernel
@@ -499,7 +538,9 @@ class IdxQKernel:
         sB = storage.sB.get_tensor(b_layout.outer, swizzle=b_layout.inner)
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
         tAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, 1))
-        tmem_ptr = cute.arch.retrieve_tmem_ptr(Float32, alignment=16, ptr_to_buffer_holding_addr=storage.tmem_holding)
+        tmem_ptr = cute.arch.retrieve_tmem_ptr(
+            Float32, alignment=16, ptr_to_buffer_holding_addr=storage.tmem_holding
+        )
         tAcc = cute.make_tensor(tmem_ptr, tAcc_fake.layout)
 
         # ---------------- TMA warp: the immutable weight slice, before any dependency wait --------------------------
@@ -528,7 +569,10 @@ class IdxQKernel:
                     while r < Int32(TILE_M):
                         ptx.prefetch_l2_bulk(
                             w_addr
-                            + (Int64(head * Int32(TILE_M) + r) * Int64(K_IN) + Int64((kc0 + n_pre) * Int32(KC)))
+                            + (
+                                Int64(head * Int32(TILE_M) + r) * Int64(K_IN)
+                                + Int64((kc0 + n_pre) * Int32(KC))
+                            )
                             * Int64(2),
                             nbytes,
                         )
@@ -572,7 +616,9 @@ class IdxQKernel:
                         if mi == nkc - Int32(1):
                             _stamp_clock(sbase + Int64(6 * 8))
                 for kp in cutlass.range_constexpr(num_kphases):
-                    cute.gemm(tiled_mma, acc, tCrA[(None, None, kp, ms)], tCrB[(None, None, kp, mi)], acc)
+                    cute.gemm(
+                        tiled_mma, acc, tCrA[(None, None, kp, ms)], tCrB[(None, None, kp, mi)], acc
+                    )
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
                 with cute.arch.elect_one():
                     tcgen05.commit(empty + ms)
@@ -613,8 +659,12 @@ class IdxQKernel:
                 cs_row = cs_addr + poss[k] * Int64(ROPE_DIM * 4)
                 c0s[k] = _ld_global_f32(cs_row + Int64(lr * Int32(2)) * Int64(4))
                 c1s[k] = _ld_global_f32(cs_row + Int64(lr * Int32(2) + Int32(1)) * Int64(4))
-                s0s[k] = _ld_global_f32(cs_row + Int64(Int32(ROPE_DIM // 2) + lr * Int32(2)) * Int64(4))
-                s1s[k] = _ld_global_f32(cs_row + Int64(Int32(ROPE_DIM // 2 + 1) + lr * Int32(2)) * Int64(4))
+                s0s[k] = _ld_global_f32(
+                    cs_row + Int64(Int32(ROPE_DIM // 2) + lr * Int32(2)) * Int64(4)
+                )
+                s1s[k] = _ld_global_f32(
+                    cs_row + Int64(Int32(ROPE_DIM // 2 + 1) + lr * Int32(2)) * Int64(4)
+                )
                 hws[k] = _ld_global_bf16_f32(wts_addr + Int64(rr * ldw + head) * Int64(2))
             if cutlass.const_expr(self.stamps):
                 if tidx == Int32(0):
@@ -633,8 +683,11 @@ class IdxQKernel:
                 cc = tidx % Int32(8)
                 rb = tidx // Int32(8)
                 r8 = rb % Int32(8)
-                sb0 = Int32(storage.sB.data_ptr().toint()) + (rb // Int32(8)) * Int32(1024) + r8 * Int32(128) + (
-                    (cc ^ r8) * Int32(16)
+                sb0 = (
+                    Int32(storage.sB.data_ptr().toint())
+                    + (rb // Int32(8)) * Int32(1024)
+                    + r8 * Int32(128)
+                    + ((cc ^ r8) * Int32(16))
                 )
                 src0 = qr_addr + Int64(rb * ldqr + kc0 * Int32(KC) + cc * Int32(8)) * Int64(2)
                 row16 = Int64(ldqr) * Int64(32)  # 16 rows, bytes
@@ -657,7 +710,9 @@ class IdxQKernel:
                     if tidx == Int32(0):
                         _stamp_clock(sbase + Int64(4 * 8))
             else:
-                self._load_b(Int32(storage.sB.data_ptr().toint()), qr_addr, ldqr, rows, kc0, nkc, tidx)
+                self._load_b(
+                    Int32(storage.sB.data_ptr().toint()), qr_addr, ldqr, rows, kc0, nkc, tidx
+                )
                 if cutlass.const_expr(self.stamps):
                     if tidx == Int32(0):
                         _stamp_clock(sbase + Int64(4 * 8))
@@ -668,7 +723,9 @@ class IdxQKernel:
                 if tidx == Int32(0):
                     _stamp_clock(sbase + Int64(8 * 8))
             ptx.tcgen05_fence_after()
-            vals = ptx.tmem_ld_32x32b(Int32(tAcc[(None, None, None, 0)].iterator.toint()) + lane_off, n_mma)
+            vals = ptx.tmem_ld_32x32b(
+                Int32(tAcc[(None, None, None, 0)].iterator.toint()) + lane_off, n_mma
+            )
             if cutlass.const_expr(self.stamps):
                 if tidx == Int32(0):
                     _stamp_clock(sbase + Int64(9 * 8))
@@ -686,7 +743,12 @@ class IdxQKernel:
                     stg = Int32(storage.sA.data_ptr().toint())
                     for r in cutlass.range_constexpr(n_mma):
                         if Int32(r) < rows:
-                            ptx.sts_f32(stg + Int32(((r % C) * own_max + r // C) * TILE_M * 4) + tidx * Int32(4), vals[r])
+                            ptx.sts_f32(
+                                stg
+                                + Int32(((r % C) * own_max + r // C) * TILE_M * 4)
+                                + tidx * Int32(4),
+                                vals[r],
+                            )
                     ptx.fence_proxy_async_shared()
                     qptx.named_barrier_sync(PUSH_BAR, EPI_WARPS * 32)
                     if tidx < Int32(C):
@@ -768,7 +830,9 @@ class IdxQKernel:
                     x3s[k] = x3
                 ms = [Float32(0.0)] * nw
                 for k in cutlass.range_constexpr(nw):
-                    ms[k] = _fmax(_fmax(_fabs(x0s[k]), _fabs(x1s[k])), _fmax(_fabs(x2s[k]), _fabs(x3s[k])))
+                    ms[k] = _fmax(
+                        _fmax(_fabs(x0s[k]), _fabs(x1s[k])), _fmax(_fabs(x2s[k]), _fabs(x3s[k]))
+                    )
                 for b in cutlass.range_constexpr(5):
                     for k in cutlass.range_constexpr(nw):
                         ms[k] = _fmax(ms[k], cute.arch.shuffle_sync_bfly(ms[k], offset=16 >> b))
@@ -787,10 +851,16 @@ class IdxQKernel:
                     if i < Int32(own_max):
                         if r < rows:
                             _st_global_e4m3x4(
-                                qf_addr + Int64(r * Int32(N_OUT) + head * Int32(HEAD_DIM) + col0), q0, q1, q2, q3
+                                qf_addr + Int64(r * Int32(N_OUT) + head * Int32(HEAD_DIM) + col0),
+                                q0,
+                                q1,
+                                q2,
+                                q3,
                             )
                             if lane == Int32(0):
-                                ptx.st_global_f32(qs_addr + Int64(r * Int32(HEADS) + head) * Int64(4), scale)
+                                ptx.st_global_f32(
+                                    qs_addr + Int64(r * Int32(HEADS) + head) * Int64(4), scale
+                                )
                                 ptx.st_global_f32(
                                     wo_addr + Int64(r * Int32(HEADS) + head) * Int64(4),
                                     _mul_rn(_mul_rn(hws[k], scale), weight_factor),
@@ -831,9 +901,17 @@ class IdxQKernel:
                     q3 = _mul_rn(x3, inv)
                     if i < Int32(own_max):
                         if r < rows:
-                            _st_global_e4m3x4(qf_addr + Int64(r * Int32(N_OUT) + head * Int32(HEAD_DIM) + col0), q0, q1, q2, q3)
+                            _st_global_e4m3x4(
+                                qf_addr + Int64(r * Int32(N_OUT) + head * Int32(HEAD_DIM) + col0),
+                                q0,
+                                q1,
+                                q2,
+                                q3,
+                            )
                             if lane == Int32(0):
-                                ptx.st_global_f32(qs_addr + Int64(r * Int32(HEADS) + head) * Int64(4), scale)
+                                ptx.st_global_f32(
+                                    qs_addr + Int64(r * Int32(HEADS) + head) * Int64(4), scale
+                                )
                                 ptx.st_global_f32(
                                     wo_addr + Int64(r * Int32(HEADS) + head) * Int64(4),
                                     _mul_rn(_mul_rn(hws[k], scale), weight_factor),

@@ -63,30 +63,14 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
-from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import builtin, llvm
 from cutlass._mlir.dialects import cute as _cute_ir
 from cutlass._mlir.dialects import cute_nvgpu as _cute_nvgpu_ir
+from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.typing import AddressSpace
 from cutlass.cutlass_dsl import T, dsl_user_op
-
-from flashinfer.tllm_enums import (
-    ActivationType,
-    DEFAULT_SWIGLU_ALPHA,
-    DEFAULT_SWIGLU_BETA,
-    DEFAULT_SWIGLU_LIMIT,
-)
-from flashinfer.cute_dsl.fp4_common import (
-    cvt_f32_to_e4m3,
-    fp8_e4m3_to_f32_and_rcp,
-    rcp_approx_ftz,
-)
-from flashinfer.quantization.quantization_cute_dsl_utils import (
-    _nvfp4_standard_quant_from_amax,
-    float_to_ue8m0_fast,
-    ue8m0_to_inv_scale_fast,
-)
+from flashinfer.cute_dsl.fp4_common import cvt_f32_to_e4m3, fp8_e4m3_to_f32_and_rcp, rcp_approx_ftz
 from flashinfer.fused_moe.cute_dsl.common.kernel_utils import (
     f32_reciprocal,
     fmin,
@@ -95,18 +79,25 @@ from flashinfer.fused_moe.cute_dsl.common.kernel_utils import (
     tanh_f32,
     vectorized_atomic_add_fp32x2,
 )
+from flashinfer.quantization.quantization_cute_dsl_utils import (
+    _nvfp4_standard_quant_from_amax,
+    float_to_ue8m0_fast,
+    ue8m0_to_inv_scale_fast,
+)
+from flashinfer.tllm_enums import (
+    DEFAULT_SWIGLU_ALPHA,
+    DEFAULT_SWIGLU_BETA,
+    DEFAULT_SWIGLU_LIMIT,
+    ActivationType,
+)
+
 from .custom_pipeline import PipelineUmmaAsync
 
 # TRT-LLM P6 port: process-wide FC1 gate/up row order of the gated weights (see the gated accumulator load).
 # False = the reference's [up16; gate16] groups; True = MegaMoE's [gate16; up16]. Set before the first compile.
 GATE_FIRST = False
-from .utils import (
-    griddepcontrol_launch_dependents,
-    griddepcontrol_wait,
-    release_gpu,
-    tma_gather4 as _blockscaled_tma_gather4,
-)
-
+from .utils import griddepcontrol_launch_dependents, griddepcontrol_wait, release_gpu  # noqa: E402
+from .utils import tma_gather4 as _blockscaled_tma_gather4  # noqa: E402
 
 
 @dsl_user_op
@@ -322,9 +313,7 @@ def _blockscaled_tma_sfb(
     descriptor_type = _cute_ir.PtrType.get(
         _cute_nvgpu_ir.TmaDescriptorTiledType.get(), AddressSpace.generic, 64
     )
-    descriptor = _cute_nvgpu_ir.get_tma_desc_addr(
-        descriptor_type, executable, loc=loc, ip=ip
-    )
+    descriptor = _cute_nvgpu_ir.get_tma_desc_addr(descriptor_type, executable, loc=loc, ip=ip)
     barrier = cutlass.Int32(mbarrier.toint())
     if cta_group == 2:
         # Both CTAs contribute their full local SFB tile to the leader barrier.
@@ -379,22 +368,16 @@ def _blockscaled_dynamic_mma(
     group_k = lcm(atom_k, native_mma_k)
     # Blockscaled MMA requires eight columns per CTA in the group.
     n_alignment = 8 * cta_group
-    n_bits = (
-        ((cutlass.Int32(valid_tokens) + n_alignment - 1) & -n_alignment) >> 3
-    ) << 17
-    widths = (native_mma_k,) * (
-        padded_stage_k // group_k * (group_k // native_mma_k)
-    ) + (atom_k,) * ((padded_stage_k % group_k) // atom_k)
+    n_bits = (((cutlass.Int32(valid_tokens) + n_alignment - 1) & -n_alignment) >> 3) << 17
+    widths = (native_mma_k,) * (padded_stage_k // group_k * (group_k // native_mma_k)) + (
+        atom_k,
+    ) * ((padded_stage_k % group_k) // atom_k)
     if native_mma_k == 96:
         stage_descriptors = []
         for operand in (a, b):
-            value = tcgen05.make_umma_smem_desc(
-                operand.iterator, operand[(None, 0, 0)].layout, "k"
-            )
+            value = tcgen05.make_umma_smem_desc(operand.iterator, operand[(None, 0, 0)].layout, "k")
             value = cutlass.Uint64(builtin.unrealized_conversion_cast([i64], [value]))
-            stage_descriptors.append(
-                (cutlass.Uint32(value), cutlass.Uint32(value >> 32))
-            )
+            stage_descriptors.append((cutlass.Uint32(value), cutlass.Uint32(value >> 32)))
     start = 0
     for inner_k, width in enumerate(widths):
         if native_mma_k == 96:
@@ -405,9 +388,7 @@ def _blockscaled_dynamic_mma(
                 assert offset % 32 == 0 and (offset // 32) & 0x38 == 0
                 if width == 96:
                     next_k = ((start + width - 1) // 256) * 256
-                    next_offset = cute.crd2idx(
-                        ((0, 0), 0, next_k // 64), operand.layout
-                    )
+                    next_offset = cute.crd2idx(((0, 0), 0, next_k // 64), operand.layout)
                     assert next_offset % 32 == 0 and (next_offset // 32) & 0x38 == 0
                     # Absolute LBO points at the next segment; all other fields
                     # are invariant, including the high word's SW128 base.
@@ -415,9 +396,7 @@ def _blockscaled_dynamic_mma(
                     lo = address | ((address + next_offset // 32) << 16)
                     hi = hi | (1 << 20)
                 values.append(
-                    (
-                        cutlass.Uint64(lo + offset // 32) | (cutlass.Uint64(hi) << 32)
-                    ).ir_value()
+                    (cutlass.Uint64(lo + offset // 32) | (cutlass.Uint64(hi) << 32)).ir_value()
                 )
             a_value, b_value = values
             sfa_atom = sfa[(None, 0, start // 16)]
@@ -428,14 +407,10 @@ def _blockscaled_dynamic_mma(
             sfa_atom = sfa[(None, 0, inner_k)]
             sfb_atom = sfb[(None, 0, inner_k)]
             a_value = (
-                a_atom.iterator.value
-                if hasattr(a_atom.iterator, "value")
-                else a_atom.iterator
+                a_atom.iterator.value if hasattr(a_atom.iterator, "value") else a_atom.iterator
             )
             b_value = (
-                b_atom.iterator.value
-                if hasattr(b_atom.iterator, "value")
-                else b_atom.iterator
+                b_atom.iterator.value if hasattr(b_atom.iterator, "value") else b_atom.iterator
             )
         acc_atom = acc[(None, 0, 0)]
         a_desc = builtin.unrealized_conversion_cast([i64], [a_value])
@@ -479,9 +454,7 @@ def _bulk_tensor_store(atom, source, channel, row, loc=None, ip=None):
     descriptor_type = _cute_ir.PtrType.get(
         _cute_nvgpu_ir.TmaDescriptorTiledType.get(), AddressSpace.generic, 64
     )
-    descriptor = _cute_nvgpu_ir.get_tma_desc_addr(
-        descriptor_type, executable, loc=loc, ip=ip
-    )
+    descriptor = _cute_nvgpu_ir.get_tma_desc_addr(descriptor_type, executable, loc=loc, ip=ip)
     llvm.inline_asm(
         None,
         [
@@ -490,8 +463,7 @@ def _bulk_tensor_store(atom, source, channel, row, loc=None, ip=None):
             cutlass.Int32(channel).ir_value(loc=loc, ip=ip),
             cutlass.Int32(row).ir_value(loc=loc, ip=ip),
         ],
-        "cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group "
-        "[$0, {$2, $3}], [$1];",
+        "cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [$0, {$2, $3}], [$1];",
         "l,r,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
@@ -547,9 +519,7 @@ def _blockscaled_rmem_view(values, count, offset=0):
 def _blockscaled_load16x32(ptr):
     values = cute.make_rmem_tensor((16,), cutlass.Float32)
     cute.copy(
-        cute.make_copy_atom(
-            tcgen05.Ld16x64bOp(tcgen05.Repetition.x16), cutlass.Float32
-        ),
+        cute.make_copy_atom(tcgen05.Ld16x64bOp(tcgen05.Repetition.x16), cutlass.Float32),
         _blockscaled_tmem_view(ptr, 16, 32),
         _blockscaled_rmem_view(values, 16),
     )
@@ -574,9 +544,7 @@ def _blockscaled_transpose16x32(values, scratch_ptr):
         for i in cutlass.range_constexpr(16):
             result[i, fragment] = values[fragment][perm1[i]]
         cute.copy(
-            cute.make_copy_atom(
-                tcgen05.St16x128bOp(tcgen05.Repetition.x8), cutlass.Float32
-            ),
+            cute.make_copy_atom(tcgen05.St16x128bOp(tcgen05.Repetition.x8), cutlass.Float32),
             _blockscaled_rmem_view(result[None, fragment], 16),
             _blockscaled_tmem_view(scratch_ptr + fragment * (16 << 16), 16, 32),
         )
@@ -584,16 +552,12 @@ def _blockscaled_transpose16x32(values, scratch_ptr):
     # Load both source halves before either transposed destination overwrites them.
     for fragment in cutlass.range_constexpr(fragments):
         cute.copy(
-            cute.make_copy_atom(
-                tcgen05.Ld16x64bOp(tcgen05.Repetition.x16), cutlass.Float32
-            ),
+            cute.make_copy_atom(tcgen05.Ld16x64bOp(tcgen05.Repetition.x16), cutlass.Float32),
             _blockscaled_tmem_view(scratch_ptr + fragment * (16 << 16), 16, 32),
             _blockscaled_rmem_view(work[None, fragment], 16),
         )
     cute.arch.fence_view_async_tmem_load()
-    atom_store = cute.make_copy_atom(
-        tcgen05.St32x32bOp(tcgen05.Repetition.x16), cutlass.Float32
-    )
+    atom_store = cute.make_copy_atom(tcgen05.St32x32bOp(tcgen05.Repetition.x16), cutlass.Float32)
     for fragment in cutlass.range_constexpr(fragments):
         cute.copy(
             atom_store,
@@ -601,16 +565,12 @@ def _blockscaled_transpose16x32(values, scratch_ptr):
             _blockscaled_tmem_view(scratch_ptr + fragment * 16, 32, 16),
         )
     cute.arch.fence_view_async_tmem_store()
-    atom_load3 = cute.make_copy_atom(
-        tcgen05.Ld16x256bOp(tcgen05.Repetition.x2), cutlass.Float32
-    )
+    atom_load3 = cute.make_copy_atom(tcgen05.Ld16x256bOp(tcgen05.Repetition.x2), cutlass.Float32)
     for fragment in cutlass.range_constexpr(fragments):
         for half in cutlass.range_constexpr(2):
             cute.copy(
                 atom_load3,
-                _blockscaled_tmem_view(
-                    scratch_ptr + fragment * 16 + half * (16 << 16), 16, 16
-                ),
+                _blockscaled_tmem_view(scratch_ptr + fragment * 16 + half * (16 << 16), 16, 16),
                 _blockscaled_rmem_view(work[None, fragment], 8, half * 8),
             )
     cute.arch.fence_view_async_tmem_load()
@@ -623,16 +583,12 @@ def _blockscaled_transpose16x32(values, scratch_ptr):
             _blockscaled_tmem_view(scratch_ptr + fragment * 16, 32, 16),
         )
     cute.arch.fence_view_async_tmem_store()
-    atom_load4 = cute.make_copy_atom(
-        tcgen05.Ld16x128bOp(tcgen05.Repetition.x4), cutlass.Float32
-    )
+    atom_load4 = cute.make_copy_atom(tcgen05.Ld16x128bOp(tcgen05.Repetition.x4), cutlass.Float32)
     for fragment in cutlass.range_constexpr(fragments):
         for half in cutlass.range_constexpr(2):
             cute.copy(
                 atom_load4,
-                _blockscaled_tmem_view(
-                    scratch_ptr + fragment * 16 + half * (16 << 16), 16, 16
-                ),
+                _blockscaled_tmem_view(scratch_ptr + fragment * 16 + half * (16 << 16), 16, 16),
                 _blockscaled_rmem_view(work[None, fragment], 8, half * 8),
             )
         for i in cutlass.range_constexpr(16):
@@ -689,9 +645,7 @@ class Sm100BlockScaledMoeEpilogue:
         generate_sfc,
     ):
         if mma_tiler_mnk[0] != 128:
-            raise ValueError(
-                "The split block-scaled epilogue requires 128 channels per CTA"
-            )
+            raise ValueError("The split block-scaled epilogue requires 128 channels per CTA")
         if activation_type not in (
             None,
             ActivationType.Swiglu.value,
@@ -699,9 +653,7 @@ class Sm100BlockScaledMoeEpilogue:
             ActivationType.Relu2.value,
             ActivationType.ClampedRelu2.value,
         ):
-            raise ValueError(
-                f"Unsupported split block-scaled activation: {activation_type}"
-            )
+            raise ValueError(f"Unsupported split block-scaled activation: {activation_type}")
         if output_dtype not in (
             cutlass.Float4E2M1FN,
             cutlass.BFloat16,
@@ -793,9 +745,7 @@ class Sm100BlockScaledMoeEpilogue:
         for i in cutlass.range_constexpr(0, 16, 2):
             u = cute.arch.mul_packed_f32x2((up[i], up[i + 1]), (alpha_up, alpha_up))
             if cutlass.const_expr(self.nongated):
-                if cutlass.const_expr(
-                    self.activation_type == ActivationType.ClampedRelu2.value
-                ):
+                if cutlass.const_expr(self.activation_type == ActivationType.ClampedRelu2.value):
                     limit = self.clamped_relu2_limit
                     inv_limit = self.clamped_relu2_inv_limit
                     u = cute.arch.mul_packed_f32x2(u, (inv_limit, inv_limit))
@@ -812,15 +762,11 @@ class Sm100BlockScaledMoeEpilogue:
                 )
                 result[i], result[i + 1] = cute.arch.mul_packed_f32x2(relu, relu)
             elif cutlass.const_expr(self.gated):
-                g = cute.arch.mul_packed_f32x2(
-                    (gate[i], gate[i + 1]), (alpha_gate, alpha_gate)
-                )
+                g = cute.arch.mul_packed_f32x2((gate[i], gate[i + 1]), (alpha_gate, alpha_gate))
                 if cutlass.const_expr(self.situ_beta is not None):
                     if cutlass.const_expr(self.situ_linear_beta is not None):
                         linear_beta = cutlass.Float32(self.situ_linear_beta)
-                        inv_beta = cutlass.Float32(
-                            f32_reciprocal(self.situ_linear_beta)
-                        )
+                        inv_beta = cutlass.Float32(f32_reciprocal(self.situ_linear_beta))
                         u = (
                             linear_beta * tanh_f32(u[0] * inv_beta, fastmath=True),
                             linear_beta * tanh_f32(u[1] * inv_beta, fastmath=True),
@@ -829,16 +775,12 @@ class Sm100BlockScaledMoeEpilogue:
                         situ_f32(g[0], self.situ_beta, fastmath=True),
                         situ_f32(g[1], self.situ_beta, fastmath=True),
                     )
-                elif cutlass.const_expr(
-                    self.activation_type == ActivationType.GegluTanh.value
-                ):
+                elif cutlass.const_expr(self.activation_type == ActivationType.GegluTanh.value):
                     g = (
                         gelu_tanh_f32(g[0], fastmath=True),
                         gelu_tanh_f32(g[1], fastmath=True),
                     )
-                elif cutlass.const_expr(
-                    self.activation_type == ActivationType.Swiglu.value
-                ):
+                elif cutlass.const_expr(self.activation_type == ActivationType.Swiglu.value):
                     limit = cutlass.Float32(self.swiglu_limit)
                     g = (fmin(g[0], limit, nan=True), fmin(g[1], limit, nan=True))
                     u = (
@@ -846,8 +788,7 @@ class Sm100BlockScaledMoeEpilogue:
                         -fmin(-fmin(u[1], limit, nan=True), limit, nan=True),
                     )
                     neg_alpha_log2e = -(
-                        cutlass.Float32(self.swiglu_alpha)
-                        * cutlass.Float32(1.4426950408889634)
+                        cutlass.Float32(self.swiglu_alpha) * cutlass.Float32(1.4426950408889634)
                     )
                     arg = cute.arch.mul_packed_f32x2(
                         g,
@@ -883,9 +824,7 @@ class Sm100BlockScaledMoeEpilogue:
     @cute.jit
     def _gated_sf32_absmax(self, values, scratch_ptr, warp, lane):
         """Join adjacent warps' 16-channel fragments for each token's SF32."""
-        shared = cute.make_tensor(
-            scratch_ptr, cute.make_layout((4, 32), stride=(32, 1))
-        )
+        shared = cute.make_tensor(scratch_ptr, cute.make_layout((4, 32), stride=(32, 1)))
         local = self._absmax(values)
         shared[warp, lane] = local
         self.transpose_barrier.arrive_and_wait()
@@ -964,11 +903,7 @@ class Sm100BlockScaledMoeEpilogue:
 
     @cute.jit
     def _store_converted(self, converted, output, row, channel):
-        count = (
-            cute.size(converted)
-            * converted.element_type.width
-            // self.output_dtype.width
-        )
+        count = cute.size(converted) * converted.element_type.width // self.output_dtype.width
         target = cute.recast_tensor(
             cute.coalesce(cute.local_tile(output, (1, count), (row, channel // count))),
             converted.element_type,
@@ -978,9 +913,7 @@ class Sm100BlockScaledMoeEpilogue:
             target = cute.recast_tensor(target, self.output_dtype)
             for i in cutlass.range_constexpr(0, count, 2):
                 pair = cute.make_tensor(converted.iterator + i, cute.make_layout((2,)))
-                target_pair = cute.make_tensor(
-                    target.iterator + i, cute.make_layout((2,))
-                )
+                target_pair = cute.make_tensor(target.iterator + i, cute.make_layout((2,)))
                 _blockscaled_atomic_add_pair(pair, target_pair)
         else:
             cute.copy(
@@ -1007,9 +940,7 @@ class Sm100BlockScaledMoeEpilogue:
         return mode, scale, dest + cutlass.Int64(channel_start * 2)
 
     @cute.jit
-    def _h1b_push(
-        self, converted, mode, scale, staging, st_mode, st_dest, channel_ok, tidx
-    ):
+    def _h1b_push(self, converted, mode, scale, staging, st_mode, st_dest, channel_ok, tidx):
         """kh1b: this token group's pushed rows, warp by warp (no shared memory, no barrier).
 
         Each lane (= token) with a pushed row turns its 32 bf16 FC2 values x (this warp's channels)
@@ -1076,14 +1007,12 @@ class Sm100BlockScaledMoeEpilogue:
         scaled_values = cute.make_rmem_tensor((32,), cutlass.Float32)
         scale = alpha
         if cutlass.const_expr(
-            self.scatter_output
-            and self.final_scale_dtype in (cutlass.BFloat16, cutlass.Float16)
+            self.scatter_output and self.final_scale_dtype in (cutlass.BFloat16, cutlass.Float16)
         ):
             scale = cutlass.Float32(self.final_scale_dtype(scale))
         for i in cutlass.range_constexpr(16):
             if cutlass.const_expr(
-                self.scatter_output
-                and (self.use_per_token_scale or self.use_fused_finalize)
+                self.scatter_output and (self.use_per_token_scale or self.use_fused_finalize)
             ):
                 # Native Ld16x64 ownership: each pair shares one token and
                 # channels c/c+16. Metadata already includes its scale rounding.
@@ -1092,9 +1021,7 @@ class Sm100BlockScaledMoeEpilogue:
             scaled = cute.arch.mul_packed_f32x2((top[i], bottom[i]), (scale, scale))
             scaled_values[2 * i], scaled_values[2 * i + 1] = scaled
         packed = cute.make_rmem_tensor((16,), cutlass.Float32)
-        packed.store(
-            scaled_values.load().to(self.output_dtype).bitcast(cutlass.Float32)
-        )
+        packed.store(scaled_values.load().to(self.output_dtype).bitcast(cutlass.Float32))
         words = _blockscaled_transpose16x32((packed,), scratch)[None, 0]
         halves = cute.make_rmem_tensor((32,), self.output_dtype)
         halves.store(words.load().bitcast(self.output_dtype))
@@ -1186,13 +1113,9 @@ class Sm100BlockScaledMoeEpilogue:
                     quantization = None
                     if cutlass.const_expr(self.generate_sfc):
                         if cutlass.const_expr(self.trtllm_exact):
-                            quantization = self._quantization_params_exact(
-                                absmax, alpha[0]
-                            )
+                            quantization = self._quantization_params_exact(absmax, alpha[0])
                         else:
-                            quantization = self._quantization_params(
-                                absmax, norm_const
-                            )
+                            quantization = self._quantization_params(absmax, norm_const)
                     converted = self._convert(
                         values,
                         output_sf_tensor,
@@ -1212,9 +1135,7 @@ class Sm100BlockScaledMoeEpilogue:
         ):
             top = _blockscaled_load16x32(scratch)
             bottom = _blockscaled_load16x32(scratch + (16 << 16))
-            converted = self._scale_pack_transpose(
-                top, bottom, scratch, alpha, fc2_scale, lane
-            )
+            converted = self._scale_pack_transpose(top, bottom, scratch, alpha, fc2_scale, lane)
             if cutlass.const_expr(release_acc):
                 cute.arch.fence_view_async_tmem_load()
                 acc_pipeline.consumer_release(acc_state)
@@ -1232,9 +1153,7 @@ class Sm100BlockScaledMoeEpilogue:
                         values = cute.make_tensor(
                             converted.iterator + half * 16, cute.make_layout((16,))
                         )
-                        self._store_converted(
-                            values, output_tensor, output_row, channel
-                        )
+                        self._store_converted(values, output_tensor, output_row, channel)
             if cutlass.const_expr(self.h1b_ep > 0 and self.h1b_debug != "nopush"):
                 self._h1b_push(
                     converted,
@@ -1291,15 +1210,11 @@ class Sm100BlockScaledMoeEpilogue:
             if token_start + lane < valid_tokens:
                 if channel < output_tensor.shape[1]:
                     words_per_half = 16 * self.output_dtype.width // 32
-                    converted = cute.make_rmem_tensor(
-                        (2 * words_per_half,), cutlass.Uint32
-                    )
+                    converted = cute.make_rmem_tensor((2 * words_per_half,), cutlass.Uint32)
                     for half in cutlass.range_constexpr(2):
                         values = top if half == 0 else bottom
                         quantization = shared_quantization
-                        if cutlass.const_expr(
-                            self.generate_sfc and self.sf_vec_size == 16
-                        ):
+                        if cutlass.const_expr(self.generate_sfc and self.sf_vec_size == 16):
                             quantization = self._quantization_params(
                                 self._absmax(values), norm_const
                             )
@@ -1343,9 +1258,7 @@ class Sm100BlockScaledMoeEpilogue:
         groups = self.tile_n // 32
         slabs = channel_tiles * groups
         for step in cutlass.range_constexpr(slabs):
-            slab = (
-                step + (1 - acc_state.phase) * (slabs - self.overlap_activation_steps)
-            ) % slabs
+            slab = (step + (1 - acc_state.phase) * (slabs - self.overlap_activation_steps)) % slabs
             channel_tile = slab // groups
             token_start = (slab % groups) * 32
             tile = cute.make_tensor(
@@ -1452,9 +1365,7 @@ class Sm100BlockScaledMoeEpilogue:
         if cutlass.const_expr(tokens not in (32, 64)):
             raise ValueError("Unsupported FC2 bulk token slab")
         uniform_scale = alpha
-        if cutlass.const_expr(
-            self.final_scale_dtype in (cutlass.BFloat16, cutlass.Float16)
-        ):
+        if cutlass.const_expr(self.final_scale_dtype in (cutlass.BFloat16, cutlass.Float16)):
             uniform_scale = cutlass.Float32(self.final_scale_dtype(uniform_scale))
         scales = None
         if cutlass.const_expr(self.use_per_token_scale):
@@ -1477,9 +1388,7 @@ class Sm100BlockScaledMoeEpilogue:
             if cutlass.const_expr(self.overlap_acc):
                 # Consume the shared interval first without two epilogue copies.
                 rotated_group = (step + groups - 64 // tokens) % groups
-                group = (
-                    step + (1 - acc_state.phase) * (groups - 64 // tokens)
-                ) % groups
+                group = (step + (1 - acc_state.phase) * (groups - 64 // tokens)) % groups
             if (group + 1) * tokens <= valid_tokens:
                 shared = shared_all[None, step % stages]
                 ptr = (
@@ -1605,9 +1514,7 @@ class Sm100BlockScaledMoeEpilogue:
                             acc_state,
                         )
                     elif cutlass.const_expr(
-                        self.overlap_acc
-                        and (step + 1) * tokens == 64
-                        and sub + 1 == tokens // 32
+                        self.overlap_acc and (step + 1) * tokens == 64 and sub + 1 == tokens // 32
                     ):
                         cute.arch.fence_view_async_tmem_load()
                         acc_pipeline.consumer_release(acc_state)
@@ -1680,9 +1587,7 @@ class Sm100BlockScaledMoeEpilogue:
                     lane,
                 )
             uniform_scale = alpha
-            if cutlass.const_expr(
-                self.final_scale_dtype in (cutlass.BFloat16, cutlass.Float16)
-            ):
+            if cutlass.const_expr(self.final_scale_dtype in (cutlass.BFloat16, cutlass.Float16)):
                 uniform_scale = cutlass.Float32(self.final_scale_dtype(uniform_scale))
             h1b_staging = None
             own_mode = None
@@ -1876,8 +1781,11 @@ class Sm100BlockScaledGroupedGemmKernel:
         # as bogus stages by every role, so results never depend on it.
         self.early_weight_stages = int(early_weight_stages or 0)
         if self.early_weight_stages and not (
-            gather_input and enable_pdl and not use_clc_scheduler
-            and mma_tiler_mnk[0] == 128 and not prefetch_weights_before_wait
+            gather_input
+            and enable_pdl
+            and not use_clc_scheduler
+            and mma_tiler_mnk[0] == 128
+            and not prefetch_weights_before_wait
         ):
             raise ValueError("early_weight_stages needs a 1-CTA static gather FC1 with PDL")
         # kwsfc: the order in which the persistent schedule (static or CLC) walks the
@@ -1892,13 +1800,11 @@ class Sm100BlockScaledGroupedGemmKernel:
         self.unit_mmaj = unit_order == "mmaj"
         if self.unit_mmaj and self.early_weight_stages:
             raise ValueError("early_weight_stages assumes the route-major static order")
-        if not self.is_valid_dtypes(
-            activation_dtype, weight_dtype, sf_dtype, sf_vec_size
-        ):
+        if not self.is_valid_dtypes(activation_dtype, weight_dtype, sf_dtype, sf_vec_size):
             raise ValueError("Unsupported SM100 blockscaled operand/scale types")
-        if (
-            k_steps is not None and (type(k_steps) is not int or k_steps not in (4, 8))
-        ) or (num_stages is not None and num_stages < 1):
+        if (k_steps is not None and (type(k_steps) is not int or k_steps not in (4, 8))) or (
+            num_stages is not None and num_stages < 1
+        ):
             raise ValueError("Invalid block-scaled pipeline depth or K steps")
         if pdl_signal_at not in ("startup", "producer_exit"):
             raise ValueError("Unsupported PDL signal boundary")
@@ -1928,18 +1834,14 @@ class Sm100BlockScaledGroupedGemmKernel:
         self.weight_dtype = weight_dtype
         self.sf_dtype = sf_dtype
         self.sf_vec_size = sf_vec_size
-        both_fp4 = (
-            activation_dtype is cutlass.Float4E2M1FN
-            and weight_dtype is cutlass.Float4E2M1FN
-        )
+        both_fp4 = activation_dtype is cutlass.Float4E2M1FN and weight_dtype is cutlass.Float4E2M1FN
         # Reuse the routed activation tile across physical M256 channel tiles.
         if mma_tiler_mnk[0] not in (128, 256, 512):
             raise ValueError("Unsupported logical output-channel tile")
         self.channel_tiles = max(1, mma_tiler_mnk[0] // 256)
         self.gather_k, atom_k = (256, 64) if both_fp4 else (128, 32)
         if type(native_mma_k) is not int or (
-            native_mma_k != atom_k
-            and not (native_mma_k == 96 and both_fp4 and sf_vec_size == 16)
+            native_mma_k != atom_k and not (native_mma_k == 96 and both_fp4 and sf_vec_size == 16)
         ):
             raise ValueError("Unsupported native blockscaled MMA K")
         self.native_mma_k = native_mma_k
@@ -1987,9 +1889,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         if mma_tiler_mnk[1] not in (16, 32, 64, 128, 256):
             raise ValueError("Unsupported routed-token tile")
         self.cta_group_size = self.mma_m // 128
-        self.cta_group = (
-            tcgen05.CtaGroup.ONE if self.cta_group_size == 1 else tcgen05.CtaGroup.TWO
-        )
+        self.cta_group = tcgen05.CtaGroup.ONE if self.cta_group_size == 1 else tcgen05.CtaGroup.TWO
         if both_fp4:
             if sf_vec_size == 16:
                 self.instruction = "mxf4nvf4.block_scale.block16"
@@ -2054,9 +1954,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         )
         if self.overlap_activation_accumulators and not self.can_overlap_accumulators:
             raise ValueError("Unsupported overlapping activation accumulator geometry")
-        self.tmem_cols = (
-            1 << (self.acc_stages * self.acc_cols + scale_cols - 1).bit_length()
-        )
+        self.tmem_cols = 1 << (self.acc_stages * self.acc_cols + scale_cols - 1).bit_length()
         self.epilogue = Sm100BlockScaledMoeEpilogue(
             mma_tiler_mnk=(128, mma_tiler_mnk[1], mma_tiler_mnk[2]),
             activation_type=activation_type,
@@ -2120,11 +2018,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         # Each CTA owns 128 weight rows. Mixed FP4 weights occupy byte slots
         # for mxf8f6f4, and each SFB atom retains all 128 scale rows.
         return (
-            128
-            * tile_k
-            * max(weight_dtype.width, activation_dtype.width)
-            // 8
-            * channel_tiles
+            128 * tile_k * max(weight_dtype.width, activation_dtype.width) // 8 * channel_tiles
             + allocated_n // cta_group_size * tile_k * activation_dtype.width // 8
             + 128 * tile_k // sf_vec_size * (channel_tiles + max(1, allocated_n // 128))
         )
@@ -2141,12 +2035,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         # The CLC response has its own 16-byte alignment inside the slab.
         scheduler_bytes = 32 * num_tile_info_stages + 48 if use_clc_scheduler else 0
         return (
-            (
-                (num_stages * (2 + 2 * gather_input) + acc_stages * 2) * 8
-                + 4
-                + scheduler_bytes
-                + 127
-            )
+            ((num_stages * (2 + 2 * gather_input) + acc_stages * 2) * 8 + 4 + scheduler_bytes + 127)
             // 128
         ) * 128 + operand_alignment
 
@@ -2185,9 +2074,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 gather_input,
             )
         )
-        _, _, scratch_bytes = cls._epilogue_storage(
-            available, bulk_output_bytes, min_scratch_bytes
-        )
+        _, _, scratch_bytes = cls._epilogue_storage(available, bulk_output_bytes, min_scratch_bytes)
         stages = (capacity - scratch_bytes) // stage_bytes
         while stages > 0 and (
             stages * stage_bytes
@@ -2226,14 +2113,10 @@ class Sm100BlockScaledGroupedGemmKernel:
         cta_group_size = logical_m // channel_tiles // 128
         allocated_n = max(32, route_tile)
         acc_cols = allocated_n * channel_tiles
-        scale_cols = (
-            tile_k // sf_vec_size * (channel_tiles + max(1, allocated_n // 128))
-        )
+        scale_cols = tile_k // sf_vec_size * (channel_tiles + max(1, allocated_n // 128))
         if acc_cols + scale_cols > cute.arch.get_max_tmem_alloc_cols("sm_100"):
             return 0, False
-        acc_stages, can_overlap = cls._accumulator_storage(
-            acc_cols, scale_cols, max_release_cols
-        )
+        acc_stages, can_overlap = cls._accumulator_storage(acc_cols, scale_cols, max_release_cols)
         stage_bytes = cls._stage_storage_bytes(
             tile_k,
             allocated_n,
@@ -2314,9 +2197,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                     queued_k = stages * tile_k
         if selected_steps is not None:
             return selected_steps
-        raise ValueError(
-            "No supported K tile fits the requested SM100 pipeline storage"
-        )
+        raise ValueError("No supported K tile fits the requested SM100 pipeline storage")
 
     def _operand_layouts(self, tiled_mma, num_stages):
         return (
@@ -2366,9 +2247,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             self.weight_dtype,
             self.sf_vec_size,
         ):
-            raise ValueError(
-                "SM100 operand layout no longer matches the storage planner"
-            )
+            raise ValueError("SM100 operand layout no longer matches the storage planner")
         num_stages = self.requested_num_stages
         if num_stages is None:
             num_stages = self._operand_stage_capacity(
@@ -2399,15 +2278,11 @@ class Sm100BlockScaledGroupedGemmKernel:
             )
         )
         (self.epilogue.bulk_tokens, self.epilogue.bulk_stages, scratch_bytes) = (
-            self._epilogue_storage(
-                available, self.bulk_output_bytes, self.h1b_scratch_bytes
-            )
+            self._epilogue_storage(available, self.bulk_output_bytes, self.h1b_scratch_bytes)
         )
         self.epilogue_scratch_floats = scratch_bytes // 4
         if available < scratch_bytes:
-            raise ValueError(
-                "Blockscaled pipeline exceeds SM100 shared memory capacity"
-            )
+            raise ValueError("Blockscaled pipeline exceeds SM100 shared memory capacity")
         self.a_layout, self.b_layout, self.sfa_layout, self.sfb_layout = layouts
 
     @staticmethod
@@ -2474,9 +2349,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         cta_group_size = tile_m // channel_tiles // 128
         if cluster_shape_mn != (cta_group_size, 1):
             return False
-        base_k = (
-            256 if activation_dtype is weight_dtype is cutlass.Float4E2M1FN else 128
-        )
+        base_k = 256 if activation_dtype is weight_dtype is cutlass.Float4E2M1FN else 128
         steps = 4 if k_steps is None else k_steps
         stage_capacity, _ = Sm100BlockScaledGroupedGemmKernel._k_stage_capacity(
             (tile_m, tile_n, base_k * steps // 4),
@@ -2527,15 +2400,11 @@ class Sm100BlockScaledGroupedGemmKernel:
     ):
         num_channels = cute.assume(num_channels, divby=128)
         reduction_size = cute.assume(reduction_size, divby=self.sf_block_k)
-        out_channels = cute.assume(
-            num_channels // (2 if self.epilogue.gated else 1), divby=16
-        )
+        out_channels = cute.assume(num_channels // (2 if self.epilogue.gated else 1), divby=16)
         source_rows = num_tokens if self.gather_input else num_routes
         # FC1 scales still belong to original tokens; the epilogue indexes them
         # through the unchanged route mapping. FC2 scales belong to route rows.
-        per_token_scale_rows = (
-            num_routes if self.per_token_scale_is_routed else num_tokens
-        )
+        per_token_scale_rows = num_routes if self.per_token_scale_is_routed else num_tokens
         output_rows = num_routes
         if cutlass.const_expr(self.use_fused_finalize):
             output_rows = num_tokens
@@ -2582,9 +2451,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         if cutlass.const_expr(output_sf_ptr is not None):
             sf_layout = blockscaled_utils.tile_atom_to_shape_SF(
                 (
-                    cute.ceil_div(num_routes, self.route_tile)
-                    * self.sfb_row_blocks
-                    * 128,
+                    cute.ceil_div(num_routes, self.route_tile) * self.sfb_row_blocks * 128,
                     out_channels,
                     1,
                 ),
@@ -2592,17 +2459,13 @@ class Sm100BlockScaledGroupedGemmKernel:
             )
             output_sf = cute.make_tensor(output_sf_ptr, sf_layout)[(None, None, 0)]
         if cutlass.const_expr(self.trtllm_exact):
-            alpha = cute.make_tensor(
-                alpha_ptr, cute.make_layout((num_experts, 2), stride=(2, 1))
-            )
+            alpha = cute.make_tensor(alpha_ptr, cute.make_layout((num_experts, 2), stride=(2, 1)))
         else:
             alpha = cute.make_tensor(alpha_ptr, cute.make_layout((num_experts,)))
         norm_const = None
         if cutlass.const_expr(norm_const_ptr is not None):
             norm_const = cute.make_tensor(norm_const_ptr, cute.make_layout((1,)))
-        token_mapping = cute.make_tensor(
-            token_mapping_ptr, cute.make_layout((num_routes,))
-        )
+        token_mapping = cute.make_tensor(token_mapping_ptr, cute.make_layout((num_routes,)))
         expert_idx = cute.make_tensor(
             expert_idx_ptr, cute.make_layout((num_routes // self.route_tile,))
         )
@@ -2621,20 +2484,14 @@ class Sm100BlockScaledGroupedGemmKernel:
             )
         clamped_relu2_limit = None
         if cutlass.const_expr(clamped_relu2_limit_ptr is not None):
-            clamped_relu2_limit = cute.make_tensor(
-                clamped_relu2_limit_ptr, cute.make_layout((1,))
-            )
+            clamped_relu2_limit = cute.make_tensor(clamped_relu2_limit_ptr, cute.make_layout((1,)))
         h1b_idx = None
         h1b_mask = None
         if cutlass.const_expr(self.h1b > 0):
             # moe_sort's expanded -> permuted map [ep * T, top_k] (-1 = not local) and this rank's
             # Lamport recv_source_mask [T] (uint64 words; bit s = source s sent slot t here).
-            h1b_idx = cute.make_tensor(
-                h1b_idx_ptr, cute.make_layout((num_tokens * self.top_k,))
-            )
-            h1b_mask = cute.make_tensor(
-                h1b_mask_ptr, cute.make_layout((num_tokens // self.h1b,))
-            )
+            h1b_idx = cute.make_tensor(h1b_idx_ptr, cute.make_layout((num_tokens * self.top_k,)))
+            h1b_mask = cute.make_tensor(h1b_mask_ptr, cute.make_layout((num_tokens // self.h1b,)))
         self(
             weights,
             activations,
@@ -2788,8 +2645,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             # a short final K tile without crossing into the next row block.
             sf_k_blocks = cute.ceil_div(weights.shape[1], self.sf_block_k)
             sf_row_blocks = (
-                cute.ceil_div(activations.shape[0], self.route_tile)
-                * self.sfb_row_blocks
+                cute.ceil_div(activations.shape[0], self.route_tile) * self.sfb_row_blocks
             )
             # Preserve the 3D descriptor's K axis even when it has one block.
             # This types the constant K extent without adding a runtime argument.
@@ -2822,9 +2678,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         # FC1 transpose works in 32-column slabs, so only ownership is rounded.
         sf_footprint = self.sf_cols * self.channel_tiles + self.sfb_cols
         self.protected_acc_cols = (
-            ((sf_footprint + 31) // 32) * 32
-            if self.overlap_activation_accumulators
-            else 64
+            ((sf_footprint + 31) // 32) * 32 if self.overlap_activation_accumulators else 64
         )
         self.acc_window_stride = self.acc_cols - self.protected_acc_cols
         self.acc_reserved_cols = (
@@ -2857,9 +2711,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 ],
                 16,
             ]
-            clc_barriers: cute.struct.MemRange[
-                cutlass.Int64, 2 if self.use_clc_scheduler else 0
-            ]
+            clc_barriers: cute.struct.MemRange[cutlass.Int64, 2 if self.use_clc_scheduler else 0]
             clc_response: cute.struct.Align[
                 cute.struct.MemRange[cutlass.Int32, 4 if self.use_clc_scheduler else 0],
                 16,
@@ -2869,15 +2721,11 @@ class Sm100BlockScaledGroupedGemmKernel:
             ]
             tmem_dealloc_mbar: cutlass.Int64
             a: cute.struct.Align[
-                cute.struct.MemRange[
-                    self.a_storage_dtype, cute.cosize(self.a_layout.outer)
-                ],
+                cute.struct.MemRange[self.a_storage_dtype, cute.cosize(self.a_layout.outer)],
                 self.operand_alignment,
             ]
             b: cute.struct.Align[
-                cute.struct.MemRange[
-                    self.activation_dtype, cute.cosize(self.b_layout.outer)
-                ],
+                cute.struct.MemRange[self.activation_dtype, cute.cosize(self.b_layout.outer)],
                 self.operand_alignment,
             ]
             sfa: cute.struct.Align[
@@ -2896,15 +2744,12 @@ class Sm100BlockScaledGroupedGemmKernel:
             raise ValueError("SharedStorage exceeds SM100 shared memory capacity")
         sched_params = None
         work_clusters = (
-            cute.ceil_div(weights.shape[0], self.mma_m * self.channel_tiles)
-            * expert_idx.shape[0]
+            cute.ceil_div(weights.shape[0], self.mma_m * self.channel_tiles) * expert_idx.shape[0]
         )
         launch_grid = (
             cutlass.max(
                 1,
-                cutlass.min(
-                    self.max_active_clusters // self.cta_group_size, work_clusters
-                ),
+                cutlass.min(self.max_active_clusters // self.cta_group_size, work_clusters),
             )
             * self.cta_group_size,
             1,
@@ -2920,9 +2765,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 ),
                 (self.cta_group_size, 1, 1),
             )
-            launch_grid = utils.ClcDynamicPersistentTileScheduler.get_grid_shape(
-                sched_params
-            )
+            launch_grid = utils.ClcDynamicPersistentTileScheduler.get_grid_shape(sched_params)
         self.kernel(
             tiled_mma,
             cluster_layout,
@@ -3111,9 +2954,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         # block // m_tiles <-> local expert of the same index) do not belong to
         # this CTA's first tile; every role then treats them as bogus stages.
         guess_expert = cutlass.min(block // total_m_tiles, weights.shape[2] - 1)
-        guess_idx = cutlass.max(
-            cutlass.min(block // total_m_tiles, num_routed_tiles - 1), 0
-        )
+        guess_idx = cutlass.max(cutlass.min(block // total_m_tiles, num_routed_tiles - 1), 0)
         return (block >= total_tiles) | (expert_idx[guess_idx] != guess_expert)
 
     @cute.jit
@@ -3123,11 +2964,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             expert_idx[cutlass.min(route + 1, num_routes - 1)] == expert
         )
         has_previous = (route > 0) & (expert_idx[cutlass.max(route - 1, 0)] == expert)
-        return (
-            cutlass.Int64(0)
-            if has_next | has_previous
-            else cutlass.Int64(0x12F0000000000000)
-        )
+        return cutlass.Int64(0) if has_next | has_previous else cutlass.Int64(0x12F0000000000000)
 
     @cute.jit
     def load_weight_stage(
@@ -3158,10 +2995,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 + (
                     0
                     if self.gather_input
-                    else self.b_copy_rows
-                    * self.tile_k
-                    * self.activation_dtype.width
-                    // 8
+                    else self.b_copy_rows * self.tile_k * self.activation_dtype.width // 8
                 )
                 + (0 if self.gather_input else self.sfb_stage_bytes)
             ),
@@ -3427,34 +3261,31 @@ class Sm100BlockScaledGroupedGemmKernel:
                             self._unit(h1b_tile, total_m_tiles, num_tiles[0]) // total_m_tiles
                         )
                         h1b_start = h1b_route * self.route_tile
-                        h1b_valid = cutlass.min(
-                            self.route_tile, mn_limit[h1b_route] - h1b_start
-                        )
+                        h1b_valid = cutlass.min(self.route_tile, mn_limit[h1b_route] - h1b_start)
                         h1b_pipe.producer_acquire(h1b_prod)
                         h1b_stage = cute.make_tensor(
-                            h1b_meta_base
-                            + cute.assume(h1b_prod.index * meta_rows * 4, divby=4),
+                            h1b_meta_base + cute.assume(h1b_prod.index * meta_rows * 4, divby=4),
                             cute.make_layout((meta_rows * 4,)),
                         )
                         if cutlass.const_expr(self.h1b_debug == "noprod"):
                             for j in cutlass.range_constexpr(meta_rows // 32):
                                 h1b_stage[(j * 32 + tidx % 32) * 4] = cutlass.Int32(0)
                         else:
-                          self._h1b_produce(
-                            h1b_stage,
-                            token_mapping,
-                            token_final_scales,
-                            h1b_idx,
-                            h1b_mask,
-                            h1b_land,
-                            h1b_stride,
-                            h1b_own,
-                            h1b_rank,
-                            output.shape[1] * 2,
-                            h1b_start,
-                            h1b_valid,
-                            tidx % 32,
-                        )
+                            self._h1b_produce(
+                                h1b_stage,
+                                token_mapping,
+                                token_final_scales,
+                                h1b_idx,
+                                h1b_mask,
+                                h1b_land,
+                                h1b_stride,
+                                h1b_own,
+                                h1b_rank,
+                                output.shape[1] * 2,
+                                h1b_start,
+                                h1b_valid,
+                                tidx % 32,
+                            )
                         h1b_pipe.producer_commit(h1b_prod)
                         h1b_prod.advance()
                         h1b_tile = h1b_tile + grid
@@ -3479,10 +3310,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_push("scheduler_item")
                         route = work.tile_idx[1]
-                        sched_tile = (
-                            route * total_m_tiles
-                            + work.tile_idx[0] // self.cta_group_size
-                        )
+                        sched_tile = route * total_m_tiles + work.tile_idx[0] // self.cta_group_size
                         if cutlass.const_expr(self.unit_mmaj):
                             # kwsfc: the hardware raster (x = m-tile fastest) is the linear
                             # schedule index; the first total_tiles of it are the work.
@@ -3494,9 +3322,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                             info_pipe.producer_acquire(info_producer)
                         if cta_rank == 0:
                             clc_pipe.producer_acquire(clc_producer)
-                            sched.advance_to_next_work(
-                                clc_pipe.producer_get_barrier(clc_producer)
-                            )
+                            sched.advance_to_next_work(clc_pipe.producer_get_barrier(clc_producer))
                             clc_producer.advance()
                         if is_routed:
                             next_tile = sched_tile
@@ -3534,9 +3360,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                     if cta_rank == 0:
                         clc_pipe.producer_tail(clc_producer)
             elif warp == self.weight_warp:
-                gA = cute.local_tile(
-                    weights, (self.mma_m, self.tile_k), (None, None, None)
-                )
+                gA = cute.local_tile(weights, (self.mma_m, self.tile_k), (None, None, None))
                 tCgA = tiled_mma.get_slice(cta_rank).partition_A(gA)
                 tAsA, tAgA = cpasync.tma_partition(
                     tma_atom_a,
@@ -3569,9 +3393,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 k_first = cutlass.Int32(0)
                 if cutlass.const_expr(self.early_weight_stages > 0):
                     ew = min(self.early_weight_stages, self.num_stages)
-                    guess_expert = cutlass.min(
-                        block // total_m_tiles, weights.shape[2] - 1
-                    )
+                    guess_expert = cutlass.min(block // total_m_tiles, weights.shape[2] - 1)
                     for k_tile in cutlass.range(ew):
                         self.load_weight_stage(
                             operand_pipe,
@@ -3594,12 +3416,8 @@ class Sm100BlockScaledGroupedGemmKernel:
                         for k_tile in cutlass.range(
                             ew, cutlass.min(ew + self.early_l2_prefetch_ktiles, k_tiles)
                         ):
-                            cute.prefetch(
-                                tma_atom_a, tAgA[(None, pf_m, k_tile, guess_expert)]
-                            )
-                            cute.prefetch(
-                                tma_atom_sfa, tAgSFA[(None, pf_m, k_tile, guess_expert)]
-                            )
+                            cute.prefetch(tma_atom_a, tAgA[(None, pf_m, k_tile, guess_expert)])
+                            cute.prefetch(tma_atom_sfa, tAgSFA[(None, pf_m, k_tile, guess_expert)])
                     griddepcontrol_wait()
                     # The tile count and maps exist only after the wait.
                     w_routed_tiles = num_tiles[0]
@@ -3607,9 +3425,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                     guess_idx = cutlass.max(
                         cutlass.min(block // total_m_tiles, w_routed_tiles - 1), 0
                     )
-                    if (block < w_total_tiles) & (
-                        expert_idx[guess_idx] == guess_expert
-                    ):
+                    if (block < w_total_tiles) & (expert_idx[guess_idx] == guess_expert):
                         k_first = cutlass.Int32(ew)
                 tile, scheduled_expert, _, info_state = self.next_work(
                     info_pipe, info_state, sInfo, block, w_total_tiles
@@ -3648,16 +3464,10 @@ class Sm100BlockScaledGroupedGemmKernel:
                     tile, scheduled_expert, _, info_state = self.next_work(
                         info_pipe, info_state, sInfo, tile + grid, w_total_tiles
                     )
-                if cutlass.const_expr(
-                    self.enable_pdl and self.prefetch_weights_before_wait
-                ):
+                if cutlass.const_expr(self.enable_pdl and self.prefetch_weights_before_wait):
                     griddepcontrol_wait()
-                if cutlass.const_expr(
-                    self.enable_pdl and self.pdl_signal_at == "producer_exit"
-                ):
-                    if cutlass.const_expr(
-                        self.scatter_output and not self.use_fused_finalize
-                    ):
+                if cutlass.const_expr(self.enable_pdl and self.pdl_signal_at == "producer_exit"):
+                    if cutlass.const_expr(self.scatter_output and not self.use_fused_finalize):
                         if publishes_ancestors:
                             release_gpu()
                     griddepcontrol_launch_dependents()
@@ -3681,16 +3491,13 @@ class Sm100BlockScaledGroupedGemmKernel:
                         valid = (
                             scheduled_valid
                             if cutlass.const_expr(self.use_clc_scheduler)
-                            else cutlass.min(
-                                self.route_tile, mn_limit[route_idx] - route_start
-                            )
+                            else cutlass.min(self.route_tile, mn_limit[route_idx] - route_start)
                         )
                         gB = cute.local_tile(
                             cute.domain_offset(
                                 (
                                     route_start
-                                    + cta_rank
-                                    * (((valid + 15) & -16) // self.cta_group_size),
+                                    + cta_rank * (((valid + 15) & -16) // self.cta_group_size),
                                     0,
                                 ),
                                 tma_activations,
@@ -3708,9 +3515,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                         for k_tile in cutlass.range(k_tiles):
                             if cutlass.const_expr(self.enable_iket):
                                 _iket.range_push("producer_activation_empty")
-                            operand_pipe.sync_object_empty.wait(
-                                producer.index, producer.phase
-                            )
+                            operand_pipe.sync_object_empty.wait(producer.index, producer.phase)
                             if cutlass.const_expr(self.enable_iket):
                                 _iket.range_pop()
                                 _iket.range_push("producer_activation_tma")
@@ -3719,13 +3524,9 @@ class Sm100BlockScaledGroupedGemmKernel:
                                 tBgB[(None, k_tile)],
                                 tBsB[(None, producer.index)],
                                 tma_bar_ptr=operand_pipe.producer_get_barrier(producer),
-                                cache_policy=cutlass.Int64(
-                                    self.activation_cache_policy
-                                ),
+                                cache_policy=cutlass.Int64(self.activation_cache_policy),
                             )
-                            for row_block in cutlass.range_constexpr(
-                                self.sfb_row_blocks
-                            ):
+                            for row_block in cutlass.range_constexpr(self.sfb_row_blocks):
                                 with cute.arch.elect_one():
                                     _blockscaled_tma_sfb(
                                         tma_atom_sfb,
@@ -3754,10 +3555,10 @@ class Sm100BlockScaledGroupedGemmKernel:
                         pipeline.PipelineUserType.Consumer, self.num_tile_info_stages
                     )
                     if cutlass.const_expr(self.early_weight_stages > 0):
-                        if self._ew_bogus(block, total_m_tiles, num_routed_tiles, total_tiles, expert_idx, weights):
-                            for _b in cutlass.range(
-                                min(self.early_weight_stages, self.num_stages)
-                            ):
+                        if self._ew_bogus(
+                            block, total_m_tiles, num_routed_tiles, total_tiles, expert_idx, weights
+                        ):
+                            for _b in cutlass.range(min(self.early_weight_stages, self.num_stages)):
                                 cute.arch.mbarrier_wait(
                                     storage.gather_local_barriers.data_ptr()
                                     + gather_consumer.index,
@@ -3766,8 +3567,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                                 cute.arch.fence_view_async_shared()
                                 with cute.arch.elect_one():
                                     _gather_mbarrier_arrive(
-                                        storage.gather_barriers.data_ptr()
-                                        + gather_consumer.index,
+                                        storage.gather_barriers.data_ptr() + gather_consumer.index,
                                         self.cta_group_size,
                                     )
                                 gather_consumer.advance()
@@ -3779,8 +3579,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                             if cutlass.const_expr(self.enable_iket):
                                 _iket.range_push("producer_gather_relay_wait")
                             cute.arch.mbarrier_wait(
-                                storage.gather_local_barriers.data_ptr()
-                                + gather_consumer.index,
+                                storage.gather_local_barriers.data_ptr() + gather_consumer.index,
                                 gather_consumer.phase,
                             )
                             if cutlass.const_expr(self.enable_iket):
@@ -3788,8 +3587,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                             cute.arch.fence_view_async_shared()
                             with cute.arch.elect_one():
                                 _gather_mbarrier_arrive(
-                                    storage.gather_barriers.data_ptr()
-                                    + gather_consumer.index,
+                                    storage.gather_barriers.data_ptr() + gather_consumer.index,
                                     self.cta_group_size,
                                 )
                             gather_consumer.advance()
@@ -3798,9 +3596,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                         )
             elif (warp == self.mma_warp) & (cta_rank == 0):
                 tSFA = cute.make_tensor(
-                    cute.recast_ptr(
-                        tmem_ptr + self.acc_reserved_cols, dtype=self.sf_dtype
-                    ),
+                    cute.recast_ptr(tmem_ptr + self.acc_reserved_cols, dtype=self.sf_dtype),
                     blockscaled_utils.make_tmem_layout_sfa(
                         tiled_mma,
                         self.physical_tiler,
@@ -3810,9 +3606,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 )
                 tSFB = cute.make_tensor(
                     cute.recast_ptr(
-                        tmem_ptr
-                        + self.acc_reserved_cols
-                        + self.sf_cols * self.channel_tiles,
+                        tmem_ptr + self.acc_reserved_cols + self.sf_cols * self.channel_tiles,
                         dtype=self.sf_dtype,
                     ),
                     blockscaled_utils.make_tmem_layout_sfb(
@@ -3871,10 +3665,10 @@ class Sm100BlockScaledGroupedGemmKernel:
                     pipeline.PipelineUserType.Consumer, self.num_tile_info_stages
                 )
                 if cutlass.const_expr(self.early_weight_stages > 0):
-                    if self._ew_bogus(block, total_m_tiles, num_routed_tiles, total_tiles, expert_idx, weights):
-                        for _b in cutlass.range(
-                            min(self.early_weight_stages, self.num_stages)
-                        ):
+                    if self._ew_bogus(
+                        block, total_m_tiles, num_routed_tiles, total_tiles, expert_idx, weights
+                    ):
+                        for _b in cutlass.range(min(self.early_weight_stages, self.num_stages)):
                             operand_pipe.consumer_wait(consumer)
                             _gather_mbarrier_wait(
                                 storage.gather_barriers.data_ptr() + consumer.index,
@@ -3893,15 +3687,11 @@ class Sm100BlockScaledGroupedGemmKernel:
                     valid = (
                         scheduled_valid
                         if cutlass.const_expr(self.use_clc_scheduler)
-                        else cutlass.min(
-                            self.route_tile, mn_limit[route_idx] - route_start
-                        )
+                        else cutlass.min(self.route_tile, mn_limit[route_idx] - route_start)
                     )
                     tile_target_b = target_b
                     tile_sfb = tSFB
-                    if cutlass.const_expr(
-                        self.native_mma_k == 96 and self.sfb_row_blocks > 1
-                    ):
+                    if cutlass.const_expr(self.native_mma_k == 96 and self.sfb_row_blocks > 1):
                         # K96 crosses SF words using the instruction's actual N.
                         # Compact the first bank for narrow tiles and place the
                         # unused bank after it in the same allocated TMEM region.
@@ -3909,9 +3699,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                         sf_words = self.sf_cols // 4
                         sf_word_stride = target_b.stride[1]
                         sf_k_stride = sf_word_stride * (1 + wide_sf)
-                        sf_n_stride = sf_word_stride * (
-                            sf_words - (sf_words - 1) * wide_sf
-                        )
+                        sf_n_stride = sf_word_stride * (sf_words - (sf_words - 1) * wide_sf)
                         tile_target_b = cute.make_tensor(
                             target_b.iterator,
                             cute.make_layout(
@@ -3971,9 +3759,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                                 None,
                                 consumer.index * self.channel_tiles,
                             )
-                            self._copy_sf(
-                                copy_a, source_a[sf_stage_a], target_a, stage_k
-                            )
+                            self._copy_sf(copy_a, source_a[sf_stage_a], target_a, stage_k)
                             if cutlass.const_expr(self.channel_tiles == 2):
                                 sf_stage_a1 = (
                                     None,
@@ -3982,9 +3768,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                                     None,
                                     consumer.index * self.channel_tiles + 1,
                                 )
-                                self._copy_sf(
-                                    copy_a1, source_a1[sf_stage_a1], target_a1, stage_k
-                                )
+                                self._copy_sf(copy_a1, source_a1[sf_stage_a1], target_a1, stage_k)
                             if cutlass.const_expr(self.gather_input):
                                 # Weight scales are ready independently of gathered B.
                                 # Issue their S2T copies while the gather can finish.
@@ -3999,14 +3783,10 @@ class Sm100BlockScaledGroupedGemmKernel:
                                 if cutlass.const_expr(self.enable_iket):
                                     _iket.range_pop()
                                     _iket.range_push("mma_sfb_copy_issue")
-                            self._copy_sf(
-                                copy_b, source_b[sf_stage], tile_target_b, stage_k
-                            )
+                            self._copy_sf(copy_b, source_b[sf_stage], tile_target_b, stage_k)
                             if cutlass.const_expr(self.enable_iket):
                                 _iket.range_pop()
-                            for channel_tile in cutlass.range_constexpr(
-                                self.channel_tiles
-                            ):
+                            for channel_tile in cutlass.range_constexpr(self.channel_tiles):
                                 if cutlass.const_expr(self.enable_iket):
                                     _iket.range_push(
                                         "mma_umma0_issue"
@@ -4018,9 +3798,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                                 if cutlass.const_expr(channel_tile > 0):
                                     tile_accumulator = cute.make_tensor(
                                         mma_accumulator.iterator
-                                        + cute.assume(
-                                            channel_tile * self.allocated_n, divby=32
-                                        ),
+                                        + cute.assume(channel_tile * self.allocated_n, divby=32),
                                         acc_layout,
                                     )
                                     tile_sfa = tSFA1
@@ -4031,8 +3809,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                                             None,
                                             None,
                                             None,
-                                            consumer.index * self.channel_tiles
-                                            + channel_tile,
+                                            consumer.index * self.channel_tiles + channel_tile,
                                         )
                                     ],
                                     fragment_b[(None, None, None, consumer.index)],
@@ -4070,9 +3847,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                 norm = norm_const[0]
             # Keep runtime activation state local to this kernel compilation.
             epilogue = copy(self.epilogue)
-            if cutlass.const_expr(
-                epilogue.activation_type == ActivationType.ClampedRelu2.value
-            ):
+            if cutlass.const_expr(epilogue.activation_type == ActivationType.ClampedRelu2.value):
                 # The PDL wait precedes this load; both values are tile-invariant.
                 epilogue.clamped_relu2_limit = clamped_relu2_limit[0]
                 epilogue.clamped_relu2_inv_limit = (
@@ -4116,8 +3891,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                     meta_rows = _h1b_meta_rows(self.route_tile)
                     h1b_pipe.consumer_wait(h1b_cons)
                     h1b_meta = cute.make_tensor(
-                        h1b_meta_base
-                        + cute.assume(h1b_cons.index * meta_rows * 4, divby=4),
+                        h1b_meta_base + cute.assume(h1b_cons.index * meta_rows * 4, divby=4),
                         cute.make_layout((meta_rows * 4,)),
                     )
                 acc_pipe.consumer_wait(consumer)
@@ -4126,10 +3900,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                     _iket.range_push("epi_body")
                 if cutlass.const_expr(self.overlap_activation_accumulators):
                     epi_accumulator = cute.make_tensor(
-                        tmem_ptr
-                        + cute.assume(
-                            consumer.phase * self.acc_window_stride, divby=32
-                        ),
+                        tmem_ptr + cute.assume(consumer.phase * self.acc_window_stride, divby=32),
                         acc_layout,
                     )
                     Sm100BlockScaledMoeEpilogue.run_overlapping_fc1(
@@ -4218,28 +3989,22 @@ class Sm100BlockScaledGroupedGemmKernel:
                     pipeline.PipelineUserType.Consumer, self.num_tile_info_stages
                 )
                 if cutlass.const_expr(self.early_weight_stages > 0):
-                    if self._ew_bogus(block, total_m_tiles, num_routed_tiles, total_tiles, expert_idx, weights):
+                    if self._ew_bogus(
+                        block, total_m_tiles, num_routed_tiles, total_tiles, expert_idx, weights
+                    ):
                         bogus_sf_row = (
-                            8 * gather_warp
-                            + 32 * ((gather_thread & 31) >> 3)
-                            + (gather_thread & 7)
+                            8 * gather_warp + 32 * ((gather_thread & 31) >> 3) + (gather_thread & 7)
                         )
-                        for _b in cutlass.range(
-                            min(self.early_weight_stages, self.num_stages)
-                        ):
-                            operand_pipe.sync_object_empty.wait(
-                                producer.index, producer.phase
-                            )
+                        for _b in cutlass.range(min(self.early_weight_stages, self.num_stages)):
+                            operand_pipe.sync_object_empty.wait(producer.index, producer.phase)
                             # The same arrival count as a real stage, no bytes.
                             if gather_thread == 0:
                                 cute.arch.mbarrier_arrive(
-                                    storage.gather_local_barriers.data_ptr()
-                                    + producer.index
+                                    storage.gather_local_barriers.data_ptr() + producer.index
                                 )
                             if bogus_sf_row < self.route_tile:
                                 cute.arch.mbarrier_arrive(
-                                    storage.gather_local_barriers.data_ptr()
-                                    + producer.index
+                                    storage.gather_local_barriers.data_ptr() + producer.index
                                 )
                             producer.advance()
                 tile, _, scheduled_valid, info_state = self.next_work(
@@ -4252,26 +4017,20 @@ class Sm100BlockScaledGroupedGemmKernel:
                     valid = (
                         scheduled_valid
                         if cutlass.const_expr(self.use_clc_scheduler)
-                        else cutlass.min(
-                            self.route_tile, mn_limit[route_idx] - route_start
-                        )
+                        else cutlass.min(self.route_tile, mn_limit[route_idx] - route_start)
                     )
                     # Keep all four coordinates warp-uniform, including OOB rows.
                     # Dynamic MMA N splits payload ownership between the two CTAs.
                     groups_per_warp = cute.ceil_div(self.b_copy_rows, 16)
                     groups_per_load = min(8, 1 << (groups_per_warp - 1).bit_length())
-                    row_ids = cute.make_rmem_tensor(
-                        (4 * groups_per_warp,), cutlass.Int32
-                    )
+                    row_ids = cute.make_rmem_tensor((4 * groups_per_warp,), cutlass.Int32)
                     for batch in cutlass.range_constexpr(
                         cute.ceil_div(groups_per_warp, groups_per_load)
                     ):
                         group = batch * groups_per_load + (
                             (gather_thread >> 2) & (groups_per_load - 1)
                         )
-                        row_base = (
-                            (gather_warp + group * 4) % (self.b_copy_rows // 4)
-                        ) * 4
+                        row_base = ((gather_warp + group * 4) % (self.b_copy_rows // 4)) * 4
                         source_row = (
                             row_base
                             + cta_rank * (((valid + 15) & -16) // self.cta_group_size)
@@ -4296,20 +4055,15 @@ class Sm100BlockScaledGroupedGemmKernel:
                     # Each lane owns a complete four-byte SF word in a different
                     # shared bank. SFB remains full-N in each CTA for group-2 S2T.
                     sf_row = (
-                        8 * gather_warp
-                        + 32 * ((gather_thread & 31) >> 3)
-                        + (gather_thread & 7)
+                        8 * gather_warp + 32 * ((gather_thread & 31) >> 3) + (gather_thread & 7)
                     )
-                    sf_offsets = cute.make_rmem_tensor(
-                        (self.sfb_row_blocks,), cutlass.Int64
-                    )
+                    sf_offsets = cute.make_rmem_tensor((self.sfb_row_blocks,), cutlass.Int64)
                     for row_block in cutlass.range_constexpr(self.sfb_row_blocks):
                         row = sf_row + row_block * 128
                         source_row = cutlass.Int32(0)
                         if row < valid:
                             source_row = cutlass.Int32(
-                                cutlass.Uint32(token_mapping[route_start + row])
-                                // self.top_k
+                                cutlass.Uint32(token_mapping[route_start + row]) // self.top_k
                             )
                         sf_offsets[row_block] = cutlass.Int64(source_row) * (
                             weights.shape[1] // self.sf_vec_size
@@ -4320,9 +4074,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                     for k_tile in cutlass.range(k_tiles):
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_push("producer_gather_empty")
-                        operand_pipe.sync_object_empty.wait(
-                            producer.index, producer.phase
-                        )
+                        operand_pipe.sync_object_empty.wait(producer.index, producer.phase)
                         if cutlass.const_expr(self.enable_iket):
                             _iket.range_pop()
                             _iket.range_push("producer_gather_issue")
@@ -4334,8 +4086,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                             )
                             if gather_thread == 0:
                                 cute.arch.mbarrier_arrive_and_expect_tx(
-                                    storage.gather_local_barriers.data_ptr()
-                                    + producer.index,
+                                    storage.gather_local_barriers.data_ptr() + producer.index,
                                     live_groups
                                     * 4
                                     * self.tile_k
@@ -4345,8 +4096,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                         else:
                             if gather_thread == 0:
                                 cute.arch.mbarrier_arrive_and_expect_tx(
-                                    storage.gather_local_barriers.data_ptr()
-                                    + producer.index,
+                                    storage.gather_local_barriers.data_ptr() + producer.index,
                                     self.b_copy_rows
                                     * self.tile_k
                                     * self.activation_dtype.width
@@ -4354,12 +4104,8 @@ class Sm100BlockScaledGroupedGemmKernel:
                                 )
                         for row_block in cutlass.range_constexpr(self.sfb_row_blocks):
                             row = sf_row + row_block * 128
-                            for sf_block in cutlass.range_constexpr(
-                                self.tile_k // self.sf_block_k
-                            ):
-                                channel = (
-                                    k_tile * self.tile_k + sf_block * self.sf_block_k
-                                )
+                            for sf_block in cutlass.range_constexpr(self.tile_k // self.sf_block_k):
+                                channel = k_tile * self.tile_k + sf_block * self.sf_block_k
                                 source = gather_activations_sf.iterator + cute.assume(
                                     sf_offsets[row_block] + channel // self.sf_vec_size,
                                     divby=4,
@@ -4379,16 +4125,13 @@ class Sm100BlockScaledGroupedGemmKernel:
                                 )
                         if sf_row < self.route_tile:
                             cute.arch.cp_async_mbarrier_arrive_noinc(
-                                storage.gather_local_barriers.data_ptr()
-                                + producer.index
+                                storage.gather_local_barriers.data_ptr() + producer.index
                             )
                         # Distribute row/K chunks together so all four warps can
                         # issue even when the route tile has fewer than four groups.
                         row_groups = self.b_copy_rows // 4
                         tasks = row_groups * (self.k_steps // 4)
-                        for task_group in cutlass.range_constexpr(
-                            cute.ceil_div(tasks, 4)
-                        ):
+                        for task_group in cutlass.range_constexpr(cute.ceil_div(tasks, 4)):
                             task = gather_warp + task_group * 4
                             row_base = (task % row_groups) * 4
                             k_chunk = task // row_groups
@@ -4407,8 +4150,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                                     _blockscaled_tma_gather4(
                                         tma_atom_b,
                                         sB.iterator + offset,
-                                        storage.gather_local_barriers.data_ptr()
-                                        + producer.index,
+                                        storage.gather_local_barriers.data_ptr() + producer.index,
                                         k_tile * self.tile_k + k_chunk * self.gather_k,
                                         row_ids[first],
                                         row_ids[first + 1],
@@ -4426,9 +4168,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         if cutlass.const_expr(self.enable_pdl and self.prefetch_weights_before_wait):
             if (warp == self.mma_warp) | (warp == self.schedule_warp):
                 griddepcontrol_wait()
-        pipeline.NamedBarrier(
-            barrier_id=1, num_threads=self.threads_per_cta
-        ).arrive_and_wait()
+        pipeline.NamedBarrier(barrier_id=1, num_threads=self.threads_per_cta).arrive_and_wait()
         if warp == 0:
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr, num_columns=self.tmem_cols)

@@ -114,14 +114,19 @@ def _qb_forward(linear):
         _count("qb_tgv")
         if torch.cuda.is_current_stream_capturing():
             _count(f"qb_captured_{rows}")
-        if _QB["calls"].get(rows, 0) < QB_VERIFY_CALLS and not torch.cuda.is_current_stream_capturing():
+        if (
+            _QB["calls"].get(rows, 0) < QB_VERIFY_CALLS
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             _QB["calls"][rows] = _QB["calls"].get(rows, 0) + 1
             base = type(mod).forward(mod, qr)
             if not torch.equal(base, out):
                 _count("qb_verify_failed")
                 _QB["failed"].add(rows)
                 diff = int((base != out).sum())
-                logger.warning(f"P2C q_b TGV t{tactic} differs from cuBLAS at {rows} rows ({diff} values): cuBLAS kept")
+                logger.warning(
+                    f"P2C q_b TGV t{tactic} differs from cuBLAS at {rows} rows ({diff} values): cuBLAS kept"
+                )
                 print(f"[P2C] rank {_rank()}: q_b TGV t{tactic} differs from cuBLAS at {rows} rows ({diff} values): "
                       f"cuBLAS kept", flush=True)  # fmt: skip
                 return base
@@ -129,7 +134,10 @@ def _qb_forward(linear):
             _QB["checked"].add(rows)
             if rows not in _QB["logged"]:
                 _QB["logged"].add(rows)
-                print(f"[P2C] rank {_rank()}: q_b TGV t{tactic} bit-identical to cuBLAS at {rows} rows", flush=True)
+                print(
+                    f"[P2C] rank {_rank()}: q_b TGV t{tactic} bit-identical to cuBLAS at {rows} rows",
+                    flush=True,
+                )
         return out
 
     return forward
@@ -157,7 +165,15 @@ def _applies(mla, rows, attn_metadata) -> bool:
 
 
 def _forward_absorption_generation_p2c(
-    self, q, compressed_kv, k_pe, attn_metadata, output, position_ids=None, latent_cache=None, **kwargs
+    self,
+    q,
+    compressed_kv,
+    k_pe,
+    attn_metadata,
+    output,
+    position_ids=None,
+    latent_cache=None,
+    **kwargs,
 ):
     rows = q.shape[0]
     if not (
@@ -167,7 +183,11 @@ def _forward_absorption_generation_p2c(
         and q.is_contiguous()
         and q.data_ptr() % 16 == 0
     ):
-        if rows in UKQ_ROWS and attn_metadata.num_contexts == 0 and torch.cuda.is_current_stream_capturing():
+        if (
+            rows in UKQ_ROWS
+            and attn_metadata.num_contexts == 0
+            and torch.cuda.is_current_stream_capturing()
+        ):
             _count(f"capture_not_served_{rows}")
         prev = self.__dict__.get("_p2c_prev")
         if prev is not None:
@@ -209,7 +229,9 @@ def _forward_absorption_generation_p2c(
         )  # fmt: skip
         _count("kv_inline")
     state = _rq2._CHECKED.get(rows, 0)
-    verify = state is not False and state < VERIFY_CALLS and not torch.cuda.is_current_stream_capturing()
+    verify = (
+        state is not False and state < VERIFY_CALLS and not torch.cuda.is_current_stream_capturing()
+    )
     kv_lens = attn_metadata.kv_lens_cuda_runtime[:num_seqs]
     _ukq.ukq_trt(q, self.k_b_proj_trans, quant_q, self.mqa.rotary_cos_sin, kv_lens, rps)
     _count("ukq")
@@ -225,14 +247,30 @@ def _forward_absorption_generation_p2c(
         # the built-in's own, so the decision rests on every FP8 query byte, the bmm scales and the offsets.
         nope_bf16 = torch.empty(heads, rows, self.kv_lora_rank, dtype=q.dtype, device=dev)
         MLA._bmm_bf16_out(
-            self, q_nope_t, self.k_b_proj_trans, self.k_b_proj_trans.transpose(1, 2), nope_bf16, None
+            self,
+            q_nope_t,
+            self.k_b_proj_trans,
+            self.k_b_proj_trans.transpose(1, 2),
+            nope_bf16,
+            None,
         )
         ok = _rq2._check_against_builtin(
-            self, q_nope_t, q_pe, latent_cache, attn_metadata, nope_bf16, quant_q, cu_rows, (cu_q, cu_kv, bmm1, bmm2)
+            self,
+            q_nope_t,
+            q_pe,
+            latent_cache,
+            attn_metadata,
+            nope_bf16,
+            quant_q,
+            cu_rows,
+            (cu_q, cu_kv, bmm1, bmm2),
         )
         _count("verified" if ok else "verify_failed")
         if not ok:
-            print(f"[P2C] rank {_rank()}: UkQpack differs from the built-in at {rows} rows: built-in kept", flush=True)
+            print(
+                f"[P2C] rank {_rank()}: UkQpack differs from the built-in at {rows} rows: built-in kept",
+                flush=True,
+            )
             return MLA.forward_absorption_generation(
                 self, q, compressed_kv, k_pe, attn_metadata, output, position_ids=position_ids,
                 latent_cache=latent_cache, **kwargs,
@@ -271,12 +309,18 @@ def install(model, mode: str, qb_spec: str, ukq_spec: str):
     trunk = model.config.num_hidden_layers
     n_ukq = n_qb = 0
     for module in model.modules():
-        if not (isinstance(module, MLA) and getattr(module, "num_heads_tp", None) == 16 and int(module.layer_idx) < trunk):
+        if not (
+            isinstance(module, MLA)
+            and getattr(module, "num_heads_tp", None) == 16
+            and int(module.layer_idx) < trunk
+        ):
             continue
         if UKQ_ROWS and not module.__dict__.get("_p2c_on", False):
             module._p2c_prev = module.__dict__.get("forward_absorption_generation")
             module._p2c_on = True
-            module.forward_absorption_generation = types.MethodType(_forward_absorption_generation_p2c, module)
+            module.forward_absorption_generation = types.MethodType(
+                _forward_absorption_generation_p2c, module
+            )
             module._mx_kv_ok = True
             if "_mx_kv_events" not in module.__dict__:
                 module._mx_kv_events = (torch.cuda.Event(), torch.cuda.Event())

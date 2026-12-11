@@ -6,7 +6,7 @@ from typing import Optional
 
 import torch
 
-from .kernel import HEADS, QB_K, QB_N, Q_STRIDE, UK_K, UK_N, QChainKernel
+from .kernel import HEADS, Q_STRIDE, QB_K, QB_N, UK_K, UK_N, QChainKernel
 
 SMEM_LIMIT = 232448
 MAX_ROWS = 64
@@ -45,7 +45,9 @@ def _compiled(n_mma, fuse_qb, cluster_k, stages, ceil_split, bf16_out, use_pdl):
     p = make_ptr(cutlass.BFloat16, 1 << 20, cute.AddressSpace.gmem, assumed_align=16)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     z64, z32 = cutlass.Int64(0), cutlass.Int32(1)
-    fn = cute.compile(kern.run, p, p, z64, z64, z64, z64, z64, z64, z64, z32, cutlass.Int32(QB_K), z32, stream)
+    fn = cute.compile(
+        kern.run, p, p, z64, z64, z64, z64, z64, z64, z64, z32, cutlass.Int32(QB_K), z32, stream
+    )
     _COMPILED[key] = fn
     return fn
 
@@ -82,22 +84,55 @@ def qchain(
     rows = int(quant_q.shape[0])
     fuse = qr is not None
     assert 1 <= rows <= MAX_ROWS and rows % rows_per_seq == 0
-    assert q_out.dtype == torch.bfloat16 and q_out.is_contiguous() and q_out.shape[1] == QB_N and q_out.shape[0] >= rows
-    assert w_uk.dtype == torch.bfloat16 and w_uk.is_contiguous() and tuple(w_uk.shape) == (HEADS, UK_N, UK_K)
-    assert quant_q.element_size() == 1 and quant_q.is_contiguous() and tuple(quant_q.shape[1:]) == (HEADS, Q_STRIDE)
+    assert (
+        q_out.dtype == torch.bfloat16
+        and q_out.is_contiguous()
+        and q_out.shape[1] == QB_N
+        and q_out.shape[0] >= rows
+    )
+    assert (
+        w_uk.dtype == torch.bfloat16
+        and w_uk.is_contiguous()
+        and tuple(w_uk.shape) == (HEADS, UK_N, UK_K)
+    )
+    assert (
+        quant_q.element_size() == 1
+        and quant_q.is_contiguous()
+        and tuple(quant_q.shape[1:]) == (HEADS, Q_STRIDE)
+    )
     assert cos_sin.dtype == torch.float32 and cos_sin.is_contiguous()
     assert kv_lens.dtype == torch.int32 and kv_lens.numel() >= rows // rows_per_seq
     if fused_q is not None:
-        assert fused_q.dtype == torch.bfloat16 and fused_q.is_contiguous() and fused_q.shape == quant_q.shape
+        assert (
+            fused_q.dtype == torch.bfloat16
+            and fused_q.is_contiguous()
+            and fused_q.shape == quant_q.shape
+        )
     if fuse:
-        assert w_qb is not None and counters is not None and counters.dtype == torch.int32 and counters.numel() >= 2 * HEADS
-        assert qr.dtype == torch.bfloat16 and qr.stride(1) == 1 and qr.shape[1] == QB_K and qr.shape[0] >= rows
-        assert w_qb.dtype == torch.bfloat16 and w_qb.is_contiguous() and tuple(w_qb.shape) == (QB_N, QB_K)
+        assert (
+            w_qb is not None
+            and counters is not None
+            and counters.dtype == torch.int32
+            and counters.numel() >= 2 * HEADS
+        )
+        assert (
+            qr.dtype == torch.bfloat16
+            and qr.stride(1) == 1
+            and qr.shape[1] == QB_K
+            and qr.shape[0] >= rows
+        )
+        assert (
+            w_qb.dtype == torch.bfloat16
+            and w_qb.is_contiguous()
+            and tuple(w_qb.shape) == (QB_N, QB_K)
+        )
     n_mma = n_mma_for(rows)
     if stages is None:
         stages = max_stages(n_mma, fuse, cluster_k) if fuse else 1
     assert stages >= 1
-    fn = _compiled(n_mma, fuse, cluster_k if fuse else 1, stages, ceil_split, fused_q is not None, use_pdl)
+    fn = _compiled(
+        n_mma, fuse, cluster_k if fuse else 1, stages, ceil_split, fused_q is not None, use_pdl
+    )
     dev = quant_q.device
     if dev.index not in _DUMMY:
         _DUMMY[dev.index] = torch.zeros(64, dtype=torch.int32, device=dev)

@@ -1,4 +1,5 @@
-# GLM-5.3 SM103 decode copy of tensorrt_llm/_torch/kernels/blackwell/top_k/gvr_topk_decode_self_sampling.py: that shared file keeps its own version; the changes this
+# GLM-5.3 SM103 decode copy of tensorrt_llm/_torch/kernels/blackwell/top_k/gvr_topk_decode_self_sampling.py: that shared
+# file keeps its own version; the changes this
 # target's decode needs live in this copy (imports re-pointed at the other copies of this package).
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 #
@@ -8850,7 +8851,9 @@ def run(logits, pre_idx, n: int, out, ws):
     ws: zero-initialised >=20,973,568-B CUDA buffer (reused across launches;
     the kernel restores the zeros it consumes)."""
     try:
-        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk import gvr_topk_decode_self_sampling_host as ct_dispatch
+        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk import (
+            gvr_topk_decode_self_sampling_host as ct_dispatch,
+        )
     except ImportError:
         import gvr_topk_decode_self_sampling_host as ct_dispatch
     b, npad = logits.shape
@@ -16606,7 +16609,9 @@ def reg_topk(logits, pre_idx, n, out, rd=None):
     """
     if rd is None:
         try:
-            from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk.gvr_topk_decode_self_sampling_host import route
+            from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk.gvr_topk_decode_self_sampling_host import (  # noqa: E501
+                route,
+            )
         except ImportError:
             from gvr_topk_decode_self_sampling_host import route
         rd = route(logits.shape[0], int(n), logits.shape[1], pre_idx.shape[1])
@@ -16617,7 +16622,9 @@ def reg_topk(logits, pre_idx, n, out, rd=None):
     compiled = get_compiled__reg(tpl)
     smem = STATIC_BYTES + rd["smem"]
     try:
-        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk.gvr_topk_decode_self_sampling_host import _dummy_kv
+        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk.gvr_topk_decode_self_sampling_host import (  # noqa: E501
+            _dummy_kv,
+        )
     except ImportError:
         from gvr_topk_decode_self_sampling_host import _dummy_kv
     kv = _dummy_kv(logits.get_device(), logits.device)  # dead varlen ABI slot
@@ -19835,7 +19842,9 @@ def run__clus(logits, pre_idx, n: int, out):
     import torch  # debug-entry only: module stays torch-free at import
 
     try:
-        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk import gvr_topk_decode_self_sampling_host as ct_dispatch
+        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk import (
+            gvr_topk_decode_self_sampling_host as ct_dispatch,
+        )
     except ImportError:
         import gvr_topk_decode_self_sampling_host as ct_dispatch
     b, npad = logits.shape
@@ -24276,7 +24285,9 @@ def regclus_topk(logits, pre_idx, n, out, rd=None):
     """
     if rd is None:
         try:
-            from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk.gvr_topk_decode_self_sampling_host import route
+            from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk.gvr_topk_decode_self_sampling_host import (  # noqa: E501
+                route,
+            )
         except ImportError:
             from gvr_topk_decode_self_sampling_host import route
         rd = route(logits.shape[0], int(n), logits.shape[1], pre_idx.shape[1])

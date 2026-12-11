@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# GLM-5.3 SM103 decode copy of tensorrt_llm/_torch/moe/kernels/blackwell/dsv4_route_quant.py: that shared file keeps its own version; the changes this
+# GLM-5.3 SM103 decode copy of tensorrt_llm/_torch/moe/kernels/blackwell/dsv4_route_quant.py: that shared file keeps its
+# own version; the changes this
 # target's decode needs live in this copy (imports re-pointed at the other copies of this package).
 
 """DeepSeek-V4 sqrt-softplus routing and NVFP4 quantization of the MoE input in one launch, optionally also
@@ -17,7 +18,6 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.smem_allocator import SmemAllocator
 
 from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL, griddepcontrol_wait
-
 from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_one as route_one
 
 try:

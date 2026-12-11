@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# GLM-5.3 SM103 decode copy of tensorrt_llm/_torch/moe/custom_ops/cute_dsl_megamoe_custom_op.py: that shared file keeps its own version; the changes this
+# GLM-5.3 SM103 decode copy of tensorrt_llm/_torch/moe/custom_ops/cute_dsl_megamoe_custom_op.py: that shared file keeps
+# its own version; the changes this
 # target's decode needs live in this copy (imports re-pointed at the other copies of this package).
 
 """CuteDSL MegaMoE NVFP4 custom op + TunableRunner.
@@ -1308,13 +1309,13 @@ def _construct_megamoe_kernel(
     """Construct the active architecture kernel and report a narrow gen rejection."""
     from cutlass.cute.nvgpu import OperandMajorMode
 
-    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.api import ImplDesc, ProblemDesc
-    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.quant_def import CombineFormat, QuantKind
-    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.megamoe_kernels import (
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.megamoe_kernels import (  # noqa: E501
         BlackwellInferenceMegaMoE,
         RubinInferenceGenphaseMegaMoE,
         RubinInferenceMegaMoE,
     )
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.api import ImplDesc, ProblemDesc
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.quant_def import CombineFormat, QuantKind
 
     local_experts, intermediate_gateup_size, hidden_size = common["static_expert_shape"]
     problem_desc = ProblemDesc(
@@ -1983,14 +1984,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
         except ImportError:
             from cuda import cuda
 
-        from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.nvlink_domain.symmetric_buffer import (
-            SymmetricBufferHost,  # noqa: F401
-        )
-        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.megamoe_kernels import (  # noqa: F401
+        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.megamoe_kernels import (  # noqa: F401, E501
             BlackwellInferenceMegaMoE,
             RubinInferenceGenphaseMegaMoE,
             RubinInferenceLocalMegaMoE,
             RubinInferenceMegaMoE,
+        )
+        from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.nvlink_domain.symmetric_buffer import (
+            SymmetricBufferHost,  # noqa: F401
         )
 
         IS_MEGAMOE_OP_AVAILABLE = True

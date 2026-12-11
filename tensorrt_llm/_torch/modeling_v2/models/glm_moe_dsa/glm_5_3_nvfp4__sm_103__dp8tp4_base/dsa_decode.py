@@ -93,7 +93,8 @@ _IDX_AUX_MAX_ROWS = 64
 #:   each full-indexer generation call at that (rank, layer, rows) key's IDXP_DUMP_AFTER-th call (default 60: past
 #:   warmup, inside the real decode) to $IDXP_DIR/rank{r}_L{layer}_R{rows}.pt.
 #: _IDXP_ORACLE "proj" (removal oracle): on the target's full-indexer layers (layer_idx < _IDXP_LAYERS: not the MTP
-#:   layer) a generation call whose key has a dump runs fused_a -> N1 -> q_b only and hands the scoring persistent device
+#:   layer) a generation call whose key has a dump runs fused_a -> N1 -> q_b only and hands the scoring persistent
+#:   device
 #:   copies of the recorded (q_fp8, q_scale, weights), loaded at the first eager call: no wk | weights_proj GEMM, wq_b
 #:   GEMM, key LayerNorm or Q/K kernel, and no indexer K-cache write (the step's new rows keep stale bytes; the logits
 #:   read the same bytes). The scoring, convert and sparse MLA run the same kernels on a real step's indexer query.
@@ -142,7 +143,16 @@ _F3_VERIFY_CALLS = 2
 _f3_state = {"checked": {}, "logged": set(), "zq": {}}
 #: "f3": whether this check's real run took F3 (its stock reference then runs the same F3 kernels, serially); frozen per
 #: check, since the reference's eager verify may finish a row count's verification between the two runs.
-_f2_check = {"suspend": False, "ref": None, "mode": None, "issued": 0, "n": 0, "fail": 0, "by": {}, "f3": None}
+_f2_check = {
+    "suspend": False,
+    "ref": None,
+    "mode": None,
+    "issued": 0,
+    "n": 0,
+    "fail": 0,
+    "by": {},
+    "f3": None,
+}
 
 
 def _plain_norm(norm) -> bool:
@@ -335,7 +345,17 @@ def _forward_dsa_proj_fused(mla, position_ids, hidden_states, attn_metadata):
             front, _ = _proj_front(mla, hidden_states, None, attn_metadata)
             q, compressed_kv, k_pe, latent_cache, _ = front
             q_fp8, q_scale, weights, k_fp8, k_scale = rec
-            return [q, compressed_kv, k_pe, latent_cache, q_fp8, k_fp8, k_scale, weights, q_scale], True
+            return [
+                q,
+                compressed_kv,
+                k_pe,
+                latent_cache,
+                q_fp8,
+                k_fp8,
+                k_scale,
+                weights,
+                q_scale,
+            ], True
     if full and _f2_ok(indexer, hidden_states_bf):
         return _forward_dsa_proj_f2(
             mla, indexer, position_ids, hidden_states, hidden_states_bf, attn_metadata
@@ -377,13 +397,25 @@ def _forward_dsa_proj_fused(mla, position_ids, hidden_states, attn_metadata):
     if iq is None:
         fused_out = indexer._project_k_and_weights(hidden_states_bf)
     if _F3 and _F2 and int(indexer.layer_idx) < _IDXP_LAYERS and _f3_static_ok(indexer):
-        _f3_verify(indexer, qr, fused_out, position_ids)  # eager calls only (warmup decides the row counts)
+        _f3_verify(
+            indexer, qr, fused_out, position_ids
+        )  # eager calls only (warmup decides the row counts)
         if _f2_check["suspend"] and _f2_check.get("f3"):
             # F2 self-check reference of a real run that took F3: the same F3 kernels in the stock (serial,
             # single-stream) order.
             k_fp8, k_scale = _f3_key_only(indexer, fused_out, position_ids, attn_metadata)
             q_fp8, q_scale, w_out = _f3_query(indexer, qr, fused_out, position_ids)
-            return [q, compressed_kv, k_pe, latent_cache, q_fp8, k_fp8, k_scale, w_out, q_scale], True
+            return [
+                q,
+                compressed_kv,
+                k_pe,
+                latent_cache,
+                q_fp8,
+                k_fp8,
+                k_scale,
+                w_out,
+                q_scale,
+            ], True
     return _indexer_qk(
         mla, indexer, qr, fused_out, iq, hidden_states_bf, position_ids, attn_metadata, front
     )
@@ -599,7 +631,9 @@ def _f2_stock_run(mla, position_ids, hidden_states, attn_metadata, out, cap) -> 
     mla._attn_forward_gen = capture_attention
     try:
         mla.mqa.prepare_sparse_write(attn_metadata)
-        proj_outputs, written = _forward_dsa_proj_fused(mla, position_ids, hidden_states, attn_metadata)
+        proj_outputs, written = _forward_dsa_proj_fused(
+            mla, position_ids, hidden_states, attn_metadata
+        )
         q, compressed_kv, k_pe, latent_cache = proj_outputs[:4]
         _forward_dsa_attn_generation(
             mla, q, compressed_kv, k_pe, latent_cache, proj_outputs[4:], position_ids, attn_metadata, out, written,
@@ -686,7 +720,9 @@ def _f2_selfcheck_call(hooks, mla, position_ids, hidden_states, attn_metadata, a
             flush=True,
         )
     if _f2_check["n"] % _F2_CHECK_EVERY == 1 or not ok:
-        summary = " ".join(f"r{r}/{d}:{c}-{f}" for (r, d), (c, f) in sorted(_f2_check["by"].items()))
+        summary = " ".join(
+            f"r{r}/{d}:{c}-{f}" for (r, d), (c, f) in sorted(_f2_check["by"].items())
+        )
         print(
             f"[F2 CHECK] rank {_idxp_rank()}: {_f2_check['n']} checks, {_f2_check['fail']} mismatches "
             f"(rows/mode:checks-mismatches {summary})",
@@ -849,8 +885,8 @@ def _f3_verify(indexer, qr, fused_out, position_ids) -> None:
     if rows not in _f3_state["logged"] or not ok:
         _f3_state["logged"].add(rows)
         print(
-            f"[F3] rank {_idxp_rank()}: idxq at {rows} rows (C{_F3_CLUSTER}): query outputs vs IndexerQKQuant on its own "
-            f"GEMM output, key-only vs full and the captured variants "
+            f"[F3] rank {_idxp_rank()}: idxq at {rows} rows (C{_F3_CLUSTER}): query outputs vs IndexerQKQuant "
+            f"on its own GEMM output, key-only vs full and the captured variants "
             f"{'bit for bit' if ok else 'DIFFER: F3 off at this row count'}",
             flush=True,
         )
@@ -961,7 +997,9 @@ def _forward_dsa_proj_f2(
         indexer, attn_metadata, inter[0], inter, is_generation=True
     )
     if check is not None:
-        check["topk"] = indexer._f2_topk.clone()  # the shared top-k buffer is rewritten by the stock recompute
+        check["topk"] = (
+            indexer._f2_topk.clone()
+        )  # the shared top-k buffer is rewritten by the stock recompute
         mla._f2_check = check
     mla._f2_qstream = qstream
     outs[0] = q
@@ -970,7 +1008,11 @@ def _forward_dsa_proj_f2(
     if rows not in _f2_logged:
         _f2_logged.add(rows)
         fag = mla.__dict__.get("forward_absorption_generation")
-        chain = getattr(getattr(fag, "__func__", fag), "__name__", "built-in") if fag is not None else "built-in"
+        chain = (
+            getattr(getattr(fag, "__func__", fag), "__name__", "built-in")
+            if fag is not None
+            else "built-in"
+        )
         print(
             f"[F2] rank {_idxp_rank()}: decode scoring ahead of the MLA query chain at layer {mla.layer_idx}, "
             f"{rows} rows (query chain {chain} on a private stream, joined at the attention call)",
@@ -998,7 +1040,9 @@ def _f2_attention(mla, qstream, run):
         joined[0] = True
         check = mla.__dict__.get("_f2_check")
         if check is not None and kwargs.get("quant_q_buffer") is not None:
-            check["quant_q"] = kwargs["quant_q_buffer"].clone()  # after the join: what the sparse MLA reads
+            check["quant_q"] = kwargs[
+                "quant_q_buffer"
+            ].clone()  # after the join: what the sparse MLA reads
         if prev is not None:
             return prev(*args, **kwargs)
         return type(mla)._attn_forward_gen(mla, *args, **kwargs)

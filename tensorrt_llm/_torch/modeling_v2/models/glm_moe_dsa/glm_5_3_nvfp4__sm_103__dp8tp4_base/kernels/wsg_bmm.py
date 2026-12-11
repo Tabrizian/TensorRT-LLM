@@ -18,14 +18,12 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass import BFloat16, Float32, Int32, Int64
+from cutlass._mlir.dialects import llvm  # noqa: F401
 from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.cutlass_dsl import T as _T  # noqa: F401
+from cutlass.cutlass_dsl import dsl_user_op
 
-from .stream_gemm import (
-    ptx,
-)
-
-from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import T as _T, dsl_user_op
+from .stream_gemm import ptx
 
 
 @dsl_user_op

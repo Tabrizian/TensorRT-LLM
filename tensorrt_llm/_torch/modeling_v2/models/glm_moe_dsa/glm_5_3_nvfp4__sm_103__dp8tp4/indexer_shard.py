@@ -30,7 +30,9 @@ from ..glm_5_3_nvfp4__sm_103__dp8tp4_base import indexer as one_pass
 _VERIFY_ROWS = one_pass._VERIFY_ROWS
 # Shard only when every rank scores at least this many requests: below it the sub-batch schedule, the encode / decode
 # and the all-gather cost more than the replicated scoring of a few requests.
-_MIN_REQUESTS_PER_RANK = int(os.environ.get("TLLM_E2_SHARD_MIN_PER", "2"))  # gap E2: the gate as an env knob (default 2)
+_MIN_REQUESTS_PER_RANK = int(
+    os.environ.get("TLLM_E2_SHARD_MIN_PER", "2")
+)  # gap E2: the gate as an env knob (default 2)
 _TOPK_HALVES = 2  # int32 -> two BF16 lanes
 _logged = False
 # Gap E2 (off unless set): assign the group's requests to ranks by context length (descending order dealt
@@ -406,8 +408,20 @@ def _fill_decode_topk_group_shard(
     per = -(-num_generations // t)
     if _BALANCE:
         return _fill_balanced(
-            self, metadata, q_fp8, weights, topk_indices_buffer, token_offset, num_gen_tokens,
-            workspace, num_generations, t, r, vr, per)
+            self,
+            metadata,
+            q_fp8,
+            weights,
+            topk_indices_buffer,
+            token_offset,
+            num_gen_tokens,
+            workspace,
+            num_generations,
+            t,
+            r,
+            vr,
+            per,
+        )
     s0 = min(num_generations, r * per)
     s1 = min(num_generations, s0 + per)
     top_k = topk_indices_buffer.shape[1]
@@ -466,15 +480,30 @@ def _fill_decode_topk_group_shard(
 def _snake_positions(j: torch.Tensor, rank: int, t: int) -> torch.Tensor:
     """Positions (in descending-length order) dealt to ``rank``: block j holds positions [j t, j t + t), dealt
     forward on even blocks and backward on odd ones."""
-    return j * t + torch.where(j % 2 == 0, torch.full_like(j, rank), torch.full_like(j, t - 1 - rank))
+    return j * t + torch.where(
+        j % 2 == 0, torch.full_like(j, rank), torch.full_like(j, t - 1 - rank)
+    )
 
 
 def _snake_count(g: int, rank: int, t: int) -> int:
     return sum(1 for p in range(g) if ((p % t) if (p // t) % 2 == 0 else (t - 1 - p % t)) == rank)
 
 
-def _fill_balanced(self, metadata, q_fp8, weights, topk_indices_buffer, token_offset, num_gen_tokens,
-                   workspace, num_generations, t, r, vr, per):
+def _fill_balanced(
+    self,
+    metadata,
+    q_fp8,
+    weights,
+    topk_indices_buffer,
+    token_offset,
+    num_gen_tokens,
+    workspace,
+    num_generations,
+    t,
+    r,
+    vr,
+    per,
+):
     from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import _DG_SCHEDULE_BLOCK_KV
     from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 
@@ -491,7 +520,9 @@ def _fill_balanced(self, metadata, q_fp8, weights, topk_indices_buffer, token_of
         ids = order[_snake_positions(torch.arange(n, device=dev), r, t)]
         rows = (token_offset + ids.view(-1, 1) * vr + vrr.view(1, -1)).reshape(-1)
         gen_lens = lens_all[ids].contiguous()
-        schedule = get_paged_mqa_logits_metadata(gen_lens.view(-1, 1), _DG_SCHEDULE_BLOCK_KV, metadata.num_sms)
+        schedule = get_paged_mqa_logits_metadata(
+            gen_lens.view(-1, 1), _DG_SCHEDULE_BLOCK_KV, metadata.num_sms
+        )
         indexer_max_seq_len = metadata.get_indexer_max_seq_len()
         logits = one_pass._OnePassLogits.run(
             q_fp8.index_select(0, rows).view(n, vr, *q_fp8.shape[1:]),
@@ -533,13 +564,16 @@ def _fill_balanced(self, metadata, q_fp8, weights, topk_indices_buffer, token_of
     src = torch.cat(src)
     dst_rows = (torch.cat(dst_req).view(-1, 1) * vr + vrr.view(1, -1)).reshape(-1)
     decoded = gathered.view(torch.int32).index_select(0, src).sub(3).div_(2, rounding_mode="floor")
-    topk_indices_buffer[token_offset : token_offset + num_gen_tokens].index_copy_(0, dst_rows, decoded)
+    topk_indices_buffer[token_offset : token_offset + num_gen_tokens].index_copy_(
+        0, dst_rows, decoded
+    )
     global _logged
     if not _logged:
         _logged = True
         logger.info(
             f"modeling_v2 GLM-5.3 SM103 DP x TP{t}: indexer decode top-k sharded over the group by context length "
-            f"(TLLM_E2_SHARD_BALANCE) at layer {self.layer_idx}: {g} requests, {n} on rank {r}")
+            f"(TLLM_E2_SHARD_BALANCE) at layer {self.layer_idx}: {g} requests, {n} on rank {r}"
+        )
     return True
 
 

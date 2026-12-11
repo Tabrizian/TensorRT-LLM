@@ -52,13 +52,13 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo, QuantMode
 
+from .. import adp_groups
+from ..adp_group_rows import GroupRowSlice
 from ..attention.attention import (maybe_allgather_for_helix_cp,
                                    maybe_slice_for_helix_cp)
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from ..attention.mla import MLA
-from .. import adp_groups
-from ..adp_group_rows import GroupRowSlice
 from ..distributed import (AllReduce, AllReduceFusionOp, AllReduceParams,
                            MoEAllReduce, MoEAllReduceParams, allgather)
 from ..locality_domain.policy import LocalityDomainPolicy
@@ -411,9 +411,6 @@ class DeepseekV3WeightLoader:
         qk_nope_head_dim = self.config.qk_nope_head_dim
         v_head_dim = self.config.v_head_dim
         kv_lora_rank = self.config.kv_lora_rank
-
-        tp_rank = self.model_config.mapping.tp_rank
-        tp_size = self.model_config.mapping.tp_size
         # Attention heads split over tp (no attention DP), not at all (attention DP), or over the attention group
         # (attention-DP groups, adp_groups); the absorbed kv_b_proj split below follows the attention module.
         attn_tp_size = adp_groups.attn_tp_size(self.model_config.mapping)
@@ -1337,8 +1334,8 @@ class Deepseekv3MoE(nn.Module):
                     rows, None, counts, final_all_reduce_params, True),
                 hidden_states, all_rank_num_tokens)
         return self._forward_local(hidden_states, hidden_states_fp4,
-                                   all_rank_num_tokens,
-                                   final_all_reduce_params, do_finalize)
+                                   all_rank_num_tokens, final_all_reduce_params,
+                                   do_finalize)
 
     def _forward_local(
         self,

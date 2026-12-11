@@ -70,8 +70,13 @@ def _smaps() -> List[dict]:
             head = line.split(None, 5)
             if "-" in head[0] and len(head) >= 5 and not head[0].endswith(":"):
                 lo, hi = (int(x, 16) for x in head[0].split("-"))
-                cur = {"lo": lo, "hi": hi, "perms": head[1], "path": head[5].strip() if len(head) > 5 else "",
-                       "flags": ""}
+                cur = {
+                    "lo": lo,
+                    "hi": hi,
+                    "perms": head[1],
+                    "path": head[5].strip() if len(head) > 5 else "",
+                    "flags": "",
+                }
                 out.append(cur)
             elif cur is not None:
                 key = head[0].rstrip(":")
@@ -104,8 +109,11 @@ def memory_report() -> str:
         t[3] += m.get("FilePmdMapped", 0) + m.get("ShmemPmdMapped", 0)
         t[4] += m.get("Locked", 0)
         t[5] += 1
-    parts = [f"{k} rss {v[0] / 2**20:.2f} GiB anon {v[1] / 2**20:.2f} thp {v[2] / 2**10:.0f} MiB "
-             f"pmd {v[3] / 2**10:.0f} MiB locked {v[4] / 2**20:.2f} GiB maps {v[5]}" for k, v in sorted(tot.items())]
+    parts = [
+        f"{k} rss {v[0] / 2**20:.2f} GiB anon {v[1] / 2**20:.2f} thp {v[2] / 2**10:.0f} MiB "
+        f"pmd {v[3] / 2**10:.0f} MiB locked {v[4] / 2**20:.2f} GiB maps {v[5]}"
+        for k, v in sorted(tot.items())
+    ]
     return "; ".join(parts)
 
 
@@ -113,7 +121,8 @@ def pin_private_memory(max_gib: float) -> Tuple[list, str]:
     """Long-term pin the resident pages of this process's private writable anonymous memory (AD's port).
 
     /proc/self/maps for the private ``rw-p`` anonymous / heap / stack / interpreter mappings up to ``max_gib`` each,
-    /proc/self/pagemap for the present, exclusively mapped pages, then io_uring_setup + io_uring_register(IORING_REGISTER_BUFFERS) on
+    /proc/self/pagemap for the present, exclusively mapped pages, then io_uring_setup +
+    io_uring_register(IORING_REGISTER_BUFFERS) on
     <= 16384 iovecs (<= 1 GiB each) per ring; a group the kernel refuses is split in halves down to single iovecs,
     which are counted as failed. Returns (ring fds, summary).
     """
@@ -140,17 +149,17 @@ def pin_private_memory(max_gib: float) -> Tuple[list, str]:
             if path and path not in ("[heap]", "[stack]", exe) and not path.startswith("[anon"):
                 continue
             n = (hi - lo) // page
-            pres = os.pread(fd, n * 8, lo // page * 8)[7::8].translate(present)
-            i = pres.find(1)
+            in_core = os.pread(fd, n * 8, lo // page * 8)[7::8].translate(present)
+            i = in_core.find(1)
             while i >= 0:
-                j = pres.find(0, i)
+                j = in_core.find(0, i)
                 j = n if j < 0 else j
                 base, length = lo + i * page, (j - i) * page
                 while length > 0:
                     c = min(length, 1 << 30)
                     iovs.append((base, c))
                     base, length = base + c, length - c
-                i = pres.find(1, j)
+                i = in_core.find(1, j)
     finally:
         os.close(fd)
     rings = []
@@ -161,7 +170,10 @@ def pin_private_memory(max_gib: float) -> Tuple[list, str]:
         if ring < 0:
             raise OSError(ctypes.get_errno(), "io_uring_setup")
         arr = (ctypes.c_uint64 * (2 * len(group)))(*[v for iov in group for v in iov])
-        if libc.syscall(_SYS_IO_URING_REGISTER, ring, _IORING_REGISTER_BUFFERS, arr, len(group)) >= 0:
+        if (
+            libc.syscall(_SYS_IO_URING_REGISTER, ring, _IORING_REGISTER_BUFFERS, arr, len(group))
+            >= 0
+        ):
             rings.append(ring)
             return
         os.close(ring)
@@ -170,15 +182,17 @@ def pin_private_memory(max_gib: float) -> Tuple[list, str]:
             failed[1] += group[0][1]
             return
         register(group[: len(group) // 2])
-        register(group[len(group) // 2:])
+        register(group[len(group) // 2 :])
 
     for k in range(0, len(iovs), 16384):
-        register(iovs[k: k + 16384])
+        register(iovs[k : k + 16384])
     with open("/proc/self/status") as f:
         vmpin = next((ln.split(":", 1)[1].strip() for ln in f if ln.startswith("VmPin")), "?")
-    return rings, (f"pin iovecs {len(iovs)} {sum(c for _, c in iovs) / 2**30:.2f} GiB rings {len(rings)} "
-                   f"failed {failed[0]} ({failed[1] / 2**20:.0f} MiB) VmPin {vmpin} "
-                   f"in {(time.time() - t0) * 1e3:.0f} ms")
+    return rings, (
+        f"pin iovecs {len(iovs)} {sum(c for _, c in iovs) / 2**30:.2f} GiB rings {len(rings)} "
+        f"failed {failed[0]} ({failed[1] / 2**20:.0f} MiB) VmPin {vmpin} "
+        f"in {(time.time() - t0) * 1e3:.0f} ms"
+    )
 
 
 def limits_report() -> str:
@@ -192,7 +206,11 @@ def limits_report() -> str:
         return "unlimited" if v == resource.RLIM_INFINITY else f"{v / 2**30:.2f} GiB"
 
     with open("/proc/self/status") as f:
-        st = {ln.split(":", 1)[0]: ln.split(":", 1)[1].strip() for ln in f if ln.startswith(("VmPin", "VmLck"))}
+        st = {
+            ln.split(":", 1)[0]: ln.split(":", 1)[1].strip()
+            for ln in f
+            if ln.startswith(("VmPin", "VmLck"))
+        }
     gpu = ""
     try:
         import torch
@@ -201,8 +219,10 @@ def limits_report() -> str:
         gpu = f" gpu free {free / 2**30:.2f} / {total / 2**30:.2f} GiB"
     except Exception as exc:  # noqa: BLE001 - informational only
         gpu = f" gpu mem_get_info failed {type(exc).__name__}"
-    return (f"RLIMIT_MEMLOCK soft {fmt(soft)} hard {fmt(hard)} VmPin {st.get('VmPin', '?')} "
-            f"VmLck {st.get('VmLck', '?')}{gpu}")
+    return (
+        f"RLIMIT_MEMLOCK soft {fmt(soft)} hard {fmt(hard)} VmPin {st.get('VmPin', '?')} "
+        f"VmLck {st.get('VmLck', '?')}{gpu}"
+    )
 
 
 def _droppable(m: dict) -> bool:
@@ -222,8 +242,11 @@ def drop_file_mappings(populate: bool = False) -> str:
             continue
         if not populate and m.get("Rss", 0) == 0:
             continue
-        r = libc.madvise(ctypes.c_void_p(m["lo"]), ctypes.c_size_t(m["hi"] - m["lo"]),
-                         _MADV_POPULATE_READ if populate else _MADV_DONTNEED)
+        r = libc.madvise(
+            ctypes.c_void_p(m["lo"]),
+            ctypes.c_size_t(m["hi"] - m["lo"]),
+            _MADV_POPULATE_READ if populate else _MADV_DONTNEED,
+        )
         if r != 0:
             fail += 1
             continue
@@ -234,7 +257,6 @@ def drop_file_mappings(populate: bool = False) -> str:
 
 
 class _Fixer:
-
     def __init__(self, executor, fixes):
         self.ex = executor
         self.fixes = fixes
@@ -261,8 +283,10 @@ class _Fixer:
             prev()
 
         executor._stage_begin = stage_begin
-        logger.info(f"[z_fix] rank {self.rank}: fixes {sorted(fixes)} at iteration {self.at}, repin every "
-                    f"{self.repin or 'never'}, alternate every {self.alt or 'never'} from {self.alt_start}")
+        logger.info(
+            f"[z_fix] rank {self.rank}: fixes {sorted(fixes)} at iteration {self.at}, repin every "
+            f"{self.repin or 'never'}, alternate every {self.alt or 'never'} from {self.alt_start}"
+        )
 
     def reenter(self) -> None:
         self.entry += 1
@@ -328,8 +352,13 @@ class _Fixer:
             if self.applied_entry != self.entry or want != self.arm:
                 self.applied_entry = self.entry
                 self._set(it, want)
-            elif want and self.repin and "pin" in self.fixes and self.last_pin is not None \
-                    and it - self.last_pin >= self.repin:
+            elif (
+                want
+                and self.repin
+                and "pin" in self.fixes
+                and self.last_pin is not None
+                and it - self.last_pin >= self.repin
+            ):
                 self._pin(it)
         except Exception as exc:  # noqa: BLE001 - diagnostic fix: never raise into the executor
             self.on = False

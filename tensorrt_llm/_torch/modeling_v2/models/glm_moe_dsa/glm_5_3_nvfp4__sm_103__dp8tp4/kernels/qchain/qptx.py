@@ -23,7 +23,14 @@ def _asm(res, operands, text, constraints, *, loc=None, ip=None):
 @dsl_user_op
 def ld_global_s32(addr: Int64, *, loc=None, ip=None) -> Int32:
     return Int32(
-        _asm(T.i32(), [Int64(addr).ir_value(loc=loc, ip=ip)], "ld.global.b32 $0, [$1];", "=r,l", loc=loc, ip=ip)
+        _asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.b32 $0, [$1];",
+            "=r,l",
+            loc=loc,
+            ip=ip,
+        )
     )
 
 

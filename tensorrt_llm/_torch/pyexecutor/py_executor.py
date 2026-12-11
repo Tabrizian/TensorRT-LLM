@@ -10305,8 +10305,8 @@ class PyExecutor:
                 self._kv_load_tracker.record_rank_states(all_rank_states)
             # Attention-DP groups: route and admit over one state per group (its first rank's; the ranks of a
             # group hold the same requests), re-keyed to group indices. Stock attention DP: the same list object.
-            route_states = (adp_groups.route_states(
-                all_rank_states, self._adp_group_tp)
+            route_states = (adp_groups.route_states(all_rank_states,
+                                                    self._adp_group_tp)
                             if self._adp_group_tp > 1 else all_rank_states)
             total_num_active_requests = sum(s.num_active_requests
                                             for s in route_states)

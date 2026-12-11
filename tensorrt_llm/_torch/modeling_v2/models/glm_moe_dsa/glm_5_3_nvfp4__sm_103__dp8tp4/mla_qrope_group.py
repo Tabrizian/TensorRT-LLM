@@ -494,7 +494,9 @@ def enable_rope_ahead_of_wuk_group(model: torch.nn.Module, rows_max=None) -> int
         from ..glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.stream_gemm.gemm import MAX_ROWS
 
         ROWS_MAX = min(int(rows_max), MAX_ROWS)
-        logger.info(f"modeling_v2 GLM-5.3 DP x TP4: RQ2 without the union sparse MLA, up to {ROWS_MAX} verify rows")
+        logger.info(
+            f"modeling_v2 GLM-5.3 DP x TP4: RQ2 without the union sparse MLA, up to {ROWS_MAX} verify rows"
+        )
     count = 0
     for module in model.modules():
         if isinstance(module, MLA) and getattr(module, "num_heads_tp", None) == W_UK[0]:

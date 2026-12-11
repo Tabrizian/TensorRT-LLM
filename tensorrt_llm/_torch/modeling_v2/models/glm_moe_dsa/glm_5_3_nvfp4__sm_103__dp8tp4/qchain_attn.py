@@ -102,7 +102,10 @@ def _qb_forward(linear):
             if sched is None:
                 n_mma = _sg.n_mma_for(rows)
                 sched = _SG_SCHED[rows] = _sg.Schedule(
-                    SG_CLUSTER, 1, _sg.max_stages(4096, 2048, n_mma, SG_CLUSTER, 1), trigger="issued"
+                    SG_CLUSTER,
+                    1,
+                    _sg.max_stages(4096, 2048, n_mma, SG_CLUSTER, 1),
+                    trigger="issued",
                 )
             _count("qb_stream_gemm")
             return _sg.stream_gemm(qr, mod.weight, out=_q_buffer(qr.device)[:rows], sched=sched)
@@ -123,7 +126,11 @@ def _install_front():
     def front(mla, hidden_states, indexer, attn_metadata):
         mla.__dict__.pop("_qc_qr", None)
         rows = attn_metadata.num_tokens
-        if not (mla.__dict__.get("_qc_on", False) and _applies(mla, rows, attn_metadata) and _fuse_qb(rows)):
+        if not (
+            mla.__dict__.get("_qc_on", False)
+            and _applies(mla, rows, attn_metadata)
+            and _fuse_qb(rows)
+        ):
             return builtin(mla, hidden_states, indexer, attn_metadata)
         _STATE["front"] = (mla, rows)
         try:
@@ -146,14 +153,26 @@ def _check_qb(mla, qr, q, rows) -> bool:
 
 
 def _forward_absorption_generation_qchain(
-    self, q, compressed_kv, k_pe, attn_metadata, output, position_ids=None, latent_cache=None, **kwargs
+    self,
+    q,
+    compressed_kv,
+    k_pe,
+    attn_metadata,
+    output,
+    position_ids=None,
+    latent_cache=None,
+    **kwargs,
 ):
     from .kernels.qchain import qchain
 
     kvh = self.__dict__.pop("_mx_kv_half", None)
     qr = self.__dict__.pop("_qc_qr", None)
     rows = q.shape[0]
-    if not (_applies(self, rows, attn_metadata) and latent_cache is not None and q.dtype == torch.bfloat16):
+    if not (
+        _applies(self, rows, attn_metadata)
+        and latent_cache is not None
+        and q.dtype == torch.bfloat16
+    ):
         if kvh is not None:
             kvh.join()
         if qr is not None:
@@ -258,7 +277,9 @@ def install(model, mode: str, cluster_k: int = 4, rows_max: int = None) -> int:
             and "forward_absorption_generation" not in module.__dict__
         ):
             module._qc_on = True
-            module.forward_absorption_generation = types.MethodType(_forward_absorption_generation_qchain, module)
+            module.forward_absorption_generation = types.MethodType(
+                _forward_absorption_generation_qchain, module
+            )
             module._mx_kv_ok = True
             module._mx_kv_events = (torch.cuda.Event(), torch.cuda.Event())
             if mode in ("b", "s"):

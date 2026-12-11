@@ -313,8 +313,11 @@ def target_top_k(indexer, *args, **kwargs):
     (``adopt_target_topk``); a module built later is given it here."""
     top_k = indexer.top_k
     if type(top_k) is not _TargetTopK and adopt_target_topk(top_k) != 1:
-        raise RuntimeError(f"GLM-5.3 SM103 target: the indexer's top-k is a {type(top_k)!r}, not a TopK")
+        raise RuntimeError(
+            f"GLM-5.3 SM103 target: the indexer's top-k is a {type(top_k)!r}, not a TopK"
+        )
     return top_k.forward(*args, **kwargs)
+
 
 def _topk_kwargs(rows: int) -> "dict | None":
     """The decode top-k's run_varlen options for ``rows`` verify rows: PDL, and the 256K unroll where it pays."""

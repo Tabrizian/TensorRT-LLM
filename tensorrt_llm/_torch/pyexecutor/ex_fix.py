@@ -42,7 +42,9 @@ def _block_like(buf_u8, rows, gen, kind, tpb=64):
     v = torch.randn((rows, tpb * 128), device=buf_u8.device, generator=gen) * 64.0
     flat[:, : tpb * 128].copy_(v.clamp_(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8))
     sc = torch.rand((rows, tpb), device=buf_u8.device, generator=gen) * 0.5 + 0.75
-    flat[:, tpb * 128: tpb * 132].copy_((sc / 448.0).contiguous().view(torch.uint8).view(rows, tpb * 4))
+    flat[:, tpb * 128 : tpb * 132].copy_(
+        (sc / 448.0).contiguous().view(torch.uint8).view(rows, tpb * 4)
+    )
     return flat.view(shape)
 
 
@@ -50,7 +52,7 @@ def _tile(buf_u8, block):
     n0, per = buf_u8.shape[0], block.shape[0]
     for a in range(0, n0, per):
         k = min(per, n0 - a)
-        buf_u8[a:a + k].copy_(block[:k])
+        buf_u8[a : a + k].copy_(block[:k])
 
 
 def _fill_manager(mgr, gen, tag, report):
@@ -80,7 +82,10 @@ def _fill_manager(mgr, gen, tag, report):
 
 
 def genonly_nowait(executor) -> None:
-    if os.environ.get("TLLM_EX_GENONLY_NOWAIT") != "1" or os.environ.get("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") != "1":
+    if (
+        os.environ.get("TLLM_EX_GENONLY_NOWAIT") != "1"
+        or os.environ.get("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") != "1"
+    ):
         return
     coord = getattr(executor, "disagg", None)
     if coord is None or not hasattr(coord, "_wait_gen_receive_ready"):
@@ -100,7 +105,9 @@ def install(executor) -> None:
 
 
 def kv_fill_on_decode(executor) -> None:
-    if os.environ.get("TLLM_EX_KVFILL_ON_DECODE") != "1" or getattr(executor, "_ex_fill_wrapped", False):
+    if os.environ.get("TLLM_EX_KVFILL_ON_DECODE") != "1" or getattr(
+        executor, "_ex_fill_wrapped", False
+    ):
         return
     inner = executor._forward_step
     state = {"had_ctx": False, "fills": 0}
@@ -115,7 +122,9 @@ def kv_fill_on_decode(executor) -> None:
             state["fills"] += 1
             os.environ["TLLM_EX_KVFILL"] = "1"
             kv_fill(executor)
-            logger.info(f"[ex_fix] kv_fill_on_decode rank {getattr(executor.dist, 'rank', 0)} fill {state['fills']}")
+            logger.info(
+                f"[ex_fix] kv_fill_on_decode rank {getattr(executor.dist, 'rank', 0)} fill {state['fills']}"
+            )
         return inner(scheduled_requests, *args, **kwargs)
 
     executor._forward_step = _forward_step
@@ -128,12 +137,16 @@ def kv_fill(executor) -> None:
     t = time.time()
     report = []
     try:
-        gen = torch.Generator(device="cuda").manual_seed(4242 + int(getattr(executor.dist, "rank", 0)))
+        gen = torch.Generator(device="cuda").manual_seed(
+            4242 + int(getattr(executor.dist, "rank", 0))
+        )
         with torch.no_grad():
             _fill_manager(getattr(executor, "kv_cache_manager", None), gen, "target", report)
             _fill_manager(getattr(executor, "draft_kv_cache_manager", None), gen, "draft", report)
         torch.cuda.synchronize()
-        logger.info(f"[ex_fix] kv_fill rank {getattr(executor.dist, 'rank', 0)}: {len(report)} buffers in "
-                    f"{time.time() - t:.1f} s; first {report[:2]} last {report[-2:]}")
+        logger.info(
+            f"[ex_fix] kv_fill rank {getattr(executor.dist, 'rank', 0)}: {len(report)} buffers in "
+            f"{time.time() - t:.1f} s; first {report[:2]} last {report[-2:]}"
+        )
     except Exception as exc:  # noqa: BLE001 - bench helper: report, never raise into the executor
         logger.warning(f"[ex_fix] kv_fill failed: {type(exc).__name__}: {exc}")

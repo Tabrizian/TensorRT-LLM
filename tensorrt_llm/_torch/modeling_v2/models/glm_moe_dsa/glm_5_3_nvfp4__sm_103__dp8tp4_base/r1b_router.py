@@ -71,5 +71,7 @@ def enable_router_r1b(model) -> int:
         r1b.precompile(_pdl())
         if not _logged:
             _logged = True
-            logger.warning(f"D32 R1b: router GEMM at {r1b.MIN_M}-{r1b.MAX_M} rows on the mma.sync kernel ({count} gates)")
+            logger.warning(
+                f"D32 R1b: router GEMM at {r1b.MIN_M}-{r1b.MAX_M} rows on the mma.sync kernel ({count} gates)"
+            )
     return count

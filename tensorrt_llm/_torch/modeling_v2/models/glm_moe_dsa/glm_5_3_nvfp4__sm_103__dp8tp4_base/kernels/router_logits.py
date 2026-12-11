@@ -41,7 +41,7 @@ import cutlass.utils as utils
 import torch
 from cutlass import Float32, Int32, Int64
 from cutlass._mlir.dialects import llvm
-from cutlass.cute.runtime import make_ptr
+from cutlass.cute.runtime import make_ptr  # noqa: F401
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from tensorrt_llm._torch.moe.kernels.blackwell import raw_ptx as ptx

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+
 import cuda.bindings.driver as _cuda
 import cutlass
 import cutlass.cute as cute
@@ -173,8 +174,7 @@ def validate_tactic(
         raise ValueError(f"unsupported split_k={tactic.split_k}")
     if not _MIN_AB_STAGES <= tactic.ab_stages <= _MAX_AB_STAGES:
         raise ValueError(
-            f"ab_stages must be in [{_MIN_AB_STAGES}, {_MAX_AB_STAGES}], "
-            f"got {tactic.ab_stages}"
+            f"ab_stages must be in [{_MIN_AB_STAGES}, {_MAX_AB_STAGES}], got {tactic.ab_stages}"
         )
     if not 1 <= m <= _MAX_M:
         raise ValueError(f"this low-M policy requires 1 <= M <= {_MAX_M}, got {m}")
@@ -184,8 +184,7 @@ def validate_tactic(
         raise ValueError(f"unsupported cta_k={tactic.cta_k}")
     if k <= 0 or k % tactic.cta_k or (k // tactic.cta_k) < tactic.split_k:
         raise ValueError(
-            f"K={k} with CTA_K={tactic.cta_k} gives fewer K tiles than "
-            f"split_k={tactic.split_k}"
+            f"K={k} with CTA_K={tactic.cta_k} gives fewer K tiles than split_k={tactic.split_k}"
         )
     smem_bytes = _smem_bytes(tactic, tactic.ab_stages)
     if smem_bytes > smem_capacity:
@@ -245,16 +244,12 @@ def _store_shared_remote_v4(
     llvm.inline_asm(
         None,
         [
-            _map_shared_rank(
-                smem_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip
-            ).ir_value(),
+            _map_shared_rank(smem_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip).ir_value(),
             value0.bitcast(Int32).ir_value(loc=loc, ip=ip),
             value1.bitcast(Int32).ir_value(loc=loc, ip=ip),
             value2.bitcast(Int32).ir_value(loc=loc, ip=ip),
             value3.bitcast(Int32).ir_value(loc=loc, ip=ip),
-            _map_shared_rank(
-                mbar_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip
-            ).ir_value(),
+            _map_shared_rank(mbar_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip).ir_value(),
         ],
         "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 "
         "[$0], {$1, $2, $3, $4}, [$5];",
@@ -358,9 +353,7 @@ class SplitKDenseGemmKernel:
                 f"{values_per_thread} "
                 "values per epilogue thread; remote stores require a multiple of 4"
             )
-        self.mailbox_elements = (
-            (tactic.split_k - 1) * self.epilog_threads * values_per_thread
-        )
+        self.mailbox_elements = (tactic.split_k - 1) * self.epilog_threads * values_per_thread
         self.expected_transaction_bytes = self.mailbox_elements * _FP32_BYTES
 
     @cute.experimental.jit
@@ -429,9 +422,7 @@ class SplitKDenseGemmKernel:
             alignment=_AB_BUFFER_ALIGN_BYTES,
         )
 
-        acc_layout = cute_ext.make_tmem_layout_acc(
-            tiled_mma, self.mma_tiler_mn, acc_stage=1
-        )
+        acc_layout = cute_ext.make_tmem_layout_acc(tiled_mma, self.mma_tiler_mn, acc_stage=1)
         c_tiler_mn = (self.cta_m, self.cta_n)
 
         bar_full = cute_ext.allocate(
@@ -791,9 +782,7 @@ class SplitKDenseGemmKernel:
                 (self.split_k - 1) * self.epilog_threads
             )
             values_per_thread = cutlass.const_expr(cute.size(rmem_layout))
-            values_per_peer = cutlass.const_expr(
-                self.epilog_threads * values_per_thread
-            )
+            values_per_peer = cutlass.const_expr(self.epilog_threads * values_per_thread)
             if split_rank != OWNER_RANK:
                 for value_idx in cutlass.range_constexpr(0, values_per_thread, 4):
                     _store_shared_remote_v4(
@@ -819,9 +808,7 @@ class SplitKDenseGemmKernel:
                         rAcc[value_idx] = (
                             rAcc[value_idx]
                             + mailbox[
-                                peer * values_per_peer
-                                + epi_tid * values_per_thread
-                                + value_idx
+                                peer * values_per_peer + epi_tid * values_per_thread + value_idx
                             ]
                         )
 
@@ -836,7 +823,7 @@ class SplitKDenseGemmKernel:
         # The reduction mbarrier covers remote stores; no cluster barrier needed.
 
 
-import torch as _torch
+import torch as _torch  # noqa: E402
 
 _SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)
 
@@ -878,9 +865,9 @@ def _bmm_bias(
 
 
 def _from_dlpack_dynamic(tensor, leading_dim: int, assumed_align: int = 32):
-    return from_dlpack(
-        tensor.detach(), assumed_align=assumed_align
-    ).mark_layout_dynamic(leading_dim=leading_dim)
+    return from_dlpack(tensor.detach(), assumed_align=assumed_align).mark_layout_dynamic(
+        leading_dim=leading_dim
+    )
 
 
 def _detect_leading_dim(tensor: _torch.Tensor) -> int:
@@ -894,9 +881,7 @@ def _detect_leading_dim(tensor: _torch.Tensor) -> int:
 def _make_layout_tensor(
     shape: tuple[int, ...], dtype: _torch.dtype, leading_dim: int
 ) -> _torch.Tensor:
-    permutation = [dim for dim in range(len(shape)) if dim != leading_dim] + [
-        leading_dim
-    ]
+    permutation = [dim for dim in range(len(shape)) if dim != leading_dim] + [leading_dim]
     return _torch.empty(
         tuple(shape[dim] for dim in permutation), dtype=dtype, device="cuda"
     ).permute([permutation.index(dim) for dim in range(len(shape))])
@@ -912,9 +897,7 @@ def _make_compile_repr_tensors(
 ):
     m, n, k, batch = 64, 8, cta_k, 1
     tensors = tuple(
-        _from_dlpack_dynamic(
-            _make_layout_tensor(shape, dtype, leading_dim), leading_dim
-        )
+        _from_dlpack_dynamic(_make_layout_tensor(shape, dtype, leading_dim), leading_dim)
         for shape, leading_dim in (
             ((batch, n, k), a_leading),
             ((batch, k, m), b_leading),
@@ -947,9 +930,7 @@ def _to_cute_swap(a, b, out, bias):
             _from_dlpack_dynamic(tensor, leading_dim)
             for tensor, leading_dim in zip(tensors, leading_dims, strict=True)
         ),
-        _from_dlpack_dynamic(
-            bias.as_strided(size=tensors[2].shape, stride=(0, 1, 0)), 1, 2
-        )
+        _from_dlpack_dynamic(bias.as_strided(size=tensors[2].shape, stride=(0, 1, 0)), 1, 2)
         if bias is not None
         else None,
         leading_dims,
@@ -966,9 +947,7 @@ def _get_compiled_splitk_kernel(
     leading_dims: tuple[int, int, int],
 ):
     if dtype not in _SUPPORTED_TORCH_DTYPES:
-        raise ValueError(
-            f"split-K dense GEMM supports {_SUPPORTED_TORCH_DTYPES}; got {dtype}"
-        )
+        raise ValueError(f"split-K dense GEMM supports {_SUPPORTED_TORCH_DTYPES}; got {dtype}")
 
     with _torch.cuda.device(device_index):
         compile_tensors = _make_compile_repr_tensors(
@@ -1009,9 +988,7 @@ def _validate_runtime_tensors(a, b, bias, out) -> tuple[int, int, int]:
         raise ValueError("split-K dense GEMM accepts only 2D tensors")
     if a.device.type != "cuda" or any(tensor.device != a.device for tensor in tensors):
         raise ValueError("all tensors must be on the same CUDA device")
-    if a.dtype not in _SUPPORTED_TORCH_DTYPES or any(
-        tensor.dtype != a.dtype for tensor in tensors
-    ):
+    if a.dtype not in _SUPPORTED_TORCH_DTYPES or any(tensor.dtype != a.dtype for tensor in tensors):
         raise ValueError("a, b, out, and bias must share BF16 or FP16 dtype")
     if any(not _dense_2d(tensor) for tensor in (a, b, out)):
         raise ValueError(
@@ -1023,15 +1000,11 @@ def _validate_runtime_tensors(a, b, bias, out) -> tuple[int, int, int]:
 
     m, k = a.shape
     if b.shape[0] != k:
-        raise ValueError(
-            f"incompatible shapes: a is {tuple(a.shape)}, b is {tuple(b.shape)}"
-        )
+        raise ValueError(f"incompatible shapes: a is {tuple(a.shape)}, b is {tuple(b.shape)}")
     n = b.shape[1]
     if out.shape != (m, n):
         raise ValueError(f"out must have shape {(m, n)}, got {tuple(out.shape)}")
-    if bias is not None and (
-        bias.ndim != 1 or bias.shape[0] != n or not bias.is_contiguous()
-    ):
+    if bias is not None and (bias.ndim != 1 or bias.shape[0] != n or not bias.is_contiguous()):
         raise ValueError(
             f"bias must be contiguous with shape {(n,)}, "
             f"got shape {tuple(bias.shape)} and stride {bias.stride()}"

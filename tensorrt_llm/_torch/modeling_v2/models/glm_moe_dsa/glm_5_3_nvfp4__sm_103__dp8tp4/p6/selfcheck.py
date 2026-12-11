@@ -39,7 +39,9 @@ def _cases(rank: int):
 
 
 def run(state, layer, be) -> bool:
-    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.dsv4_route_quant import dsv4_route_nvfp4_quant
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.dsv4_route_quant import (  # noqa: E501
+        dsv4_route_nvfp4_quant,
+    )
 
     from ...glm_5_3_nvfp4__sm_103__dp8tp4_base.topk_reduce_add_rmsnorm import (
         topk_reduce_add_rmsnorm,

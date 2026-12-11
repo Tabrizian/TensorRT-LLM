@@ -21,7 +21,6 @@ from typing import Any, Dict, Optional, Tuple, Union
 import cutlass
 import cutlass.cute as cute
 import torch
-
 from flashinfer.cute_dsl.utils import (
     current_cuda_stream,
     cutlass_to_torch_dtype,
@@ -30,28 +29,30 @@ from flashinfer.cute_dsl.utils import (
     make_ptr,
     torch_to_cutlass_dtype,
 )
-from flashinfer.tllm_enums import (
-    ActivationType,
-    DEFAULT_SWIGLU_ALPHA,
-    DEFAULT_SWIGLU_BETA,
-    DEFAULT_SWIGLU_LIMIT,
-)
-from flashinfer.utils import get_compute_capability
-
 from flashinfer.fused_moe.cute_dsl.moe_utils import (
     normalize_cute_dsl_moe_activation_type,
     validate_cute_dsl_moe_situ_config,
 )
+from flashinfer.tllm_enums import (
+    DEFAULT_SWIGLU_ALPHA,
+    DEFAULT_SWIGLU_BETA,
+    DEFAULT_SWIGLU_LIMIT,
+    ActivationType,
+)
+from flashinfer.utils import get_compute_capability
 
 try:  # FlashInfer >= 0.7.4
     from flashinfer.fused_moe.cute_dsl.moe_utils import validate_cute_dsl_moe_clamped_relu2_config
-except ImportError:  # TRT-LLM pins FlashInfer 0.7.3 (TRT-LLM P6 port): ClampedRelu2 is not served here
-
-    def validate_cute_dsl_moe_clamped_relu2_config(activation_type, clamped_relu2_limit, device=None):
+except ImportError:
+    # TRT-LLM pins FlashInfer 0.7.3 (TRT-LLM P6 port): ClampedRelu2 is not served here
+    def validate_cute_dsl_moe_clamped_relu2_config(
+        activation_type, clamped_relu2_limit, device=None
+    ):
         if activation_type == ActivationType.ClampedRelu2 or clamped_relu2_limit is not None:
             raise ValueError("ClampedRelu2 needs FlashInfer >= 0.7.4")
-from .moe_swap_ab_kernel import Sm100BlockScaledGroupedGemmKernel
 
+
+from .moe_swap_ab_kernel import Sm100BlockScaledGroupedGemmKernel
 
 _CUDA_GRID_Y_MAX = 65_535
 
@@ -61,9 +62,7 @@ _blockscaled_kernel_cache: Dict[Tuple, Any] = {}
 def _blockscaled_ptr(tensor, dtype, alignment=16):
     if tensor is None:
         return None
-    return make_ptr(
-        dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=alignment
-    )
+    return make_ptr(dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=alignment)
 
 
 def _run_blockscaled_gemm(
@@ -122,9 +121,7 @@ def _run_blockscaled_gemm(
         "evict_last": 0x14F0000000000000,
     }
     if activation_cache_policy not in cache_policies:
-        raise ValueError(
-            f"Unsupported block-scaled cache policy: {activation_cache_policy!r}"
-        )
+        raise ValueError(f"Unsupported block-scaled cache policy: {activation_cache_policy!r}")
     activation_cache_hint = cache_policies[activation_cache_policy]
     if output.dtype == torch.uint8:
         output_dtype = cutlass.Float4E2M1FN
@@ -153,9 +150,7 @@ def _run_blockscaled_gemm(
         cluster_shape_mn=cluster_shape_mn,
         k_steps=k_steps,
     ):
-        raise ValueError(
-            "Unsupported split block-scaled GEMM shape, output dtype, or K steps"
-        )
+        raise ValueError("Unsupported split block-scaled GEMM shape, output dtype, or K steps")
     mma_m, route_tile = mma_tiler_mn
     stream = current_cuda_stream()
     pointers = (
@@ -241,8 +236,7 @@ def _run_blockscaled_gemm(
     if compiled is None:
         tile_k, native_mma_k = (
             (256, 64)
-            if activation_dtype is cutlass.Float4E2M1FN
-            and weight_dtype is cutlass.Float4E2M1FN
+            if activation_dtype is cutlass.Float4E2M1FN and weight_dtype is cutlass.Float4E2M1FN
             else (128, 32)
         )
         if (
@@ -408,9 +402,7 @@ def launch_gather_gemm(
         and alpha.dim() == 2
         and alpha.shape[1] == 2
     ):
-        raise ValueError(
-            "trtllm_exact covers plain SwiGLU with NVFP4 output and alpha [E, 2]"
-        )
+        raise ValueError("trtllm_exact covers plain SwiGLU with NVFP4 output and alpha [E, 2]")
     _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps)
     if a.dtype == torch.uint8:
         reduction = a.shape[1] * 2
@@ -433,10 +425,7 @@ def launch_gather_gemm(
         )
     ):
         raise ValueError("same-device contiguous CUDA tensors required")
-    if (
-        a_scale.numel() != a.shape[0] * (reduction // sf_vec_size)
-        or a_scale.element_size() != 1
-    ):
+    if a_scale.numel() != a.shape[0] * (reduction // sf_vec_size) or a_scale.element_size() != 1:
         raise ValueError("source SF must be byte-valued linear per-token scales")
     if any(
         tensor.dtype != torch.int32
@@ -463,12 +452,9 @@ def launch_gather_gemm(
     )
     if gated != expected_gated:
         raise ValueError(
-            f"gated={gated} is inconsistent with activation_type "
-            f"{normalized_activation_type!r}"
+            f"gated={gated} is inconsistent with activation_type {normalized_activation_type!r}"
         )
-    validate_cute_dsl_moe_situ_config(
-        normalized_activation_type, situ_beta, situ_linear_beta
-    )
+    validate_cute_dsl_moe_situ_config(normalized_activation_type, situ_beta, situ_linear_beta)
     validate_cute_dsl_moe_clamped_relu2_config(
         normalized_activation_type, clamped_relu2_limit, a.device
     )
@@ -485,18 +471,12 @@ def launch_gather_gemm(
     # an ordinary (non-block-scaled) output by other internal configurations.
     if quantize_output:
         if c_dtype not in {"float4_e2m1fn", "float8_e4m3fn"}:
-            raise ValueError(
-                f"Output scale generation is unsupported for c_dtype={c_dtype}"
-            )
+            raise ValueError(f"Output scale generation is unsupported for c_dtype={c_dtype}")
         is_mxfp8_output = (
-            c_dtype == "float8_e4m3fn"
-            and sf_dtype == "float8_e8m0fnu"
-            and sf_vec_size == 32
+            c_dtype == "float8_e4m3fn" and sf_dtype == "float8_e8m0fnu" and sf_vec_size == 32
         )
         if not is_mxfp8_output and global_scale is None:
-            raise ValueError(
-                "global_scale is required for normalized block-scaled output"
-            )
+            raise ValueError("global_scale is required for normalized block-scaled output")
     elif out_scale is not None or global_scale is not None:
         raise ValueError(
             "out_scale and global_scale are only supported when quantize_output is True"
@@ -506,13 +486,8 @@ def launch_gather_gemm(
     b_dtype_cutlass = get_cutlass_dtype(b_dtype)
     sf_dtype_cutlass = get_cutlass_dtype(sf_dtype)
     c_dtype_cutlass = get_cutlass_dtype(c_dtype)
-    if (
-        a_dtype_cutlass is not b_dtype_cutlass
-        and c_dtype_cutlass is not cutlass.Float8E4M3FN
-    ):
-        raise ValueError(
-            "Mixed activation/weight formats require Float8E4M3FN FC1 output"
-        )
+    if a_dtype_cutlass is not b_dtype_cutlass and c_dtype_cutlass is not cutlass.Float8E4M3FN:
+        raise ValueError("Mixed activation/weight formats require Float8E4M3FN FC1 output")
 
     # Create output tensor if not provided
     if out is None:
@@ -535,9 +510,7 @@ def launch_gather_gemm(
         # Scale factor layout for output
         scale_atom_n = sf_vec_size * 4
         scale_rest_n = (intermediate_size + scale_atom_n - 1) // scale_atom_n
-        scale_rest_m = (
-            (permuted_m + route_tile - 1) // route_tile * ((route_tile + 127) // 128)
-        )
+        scale_rest_m = (permuted_m + route_tile - 1) // route_tile * ((route_tile + 127) // 128)
         # MMA-compatible scale factor shape, with complete atoms per route.
         if out_scale is None:
             out_scale = torch.empty(
@@ -649,17 +622,12 @@ def launch_finalize_gemm(
         raise TypeError(f"Unsupported routing weight dtype: {token_final_scales.dtype}")
     if out_dtype_cutlass not in (cutlass.Float32, cutlass.BFloat16, cutlass.Float16):
         raise ValueError(f"Unsupported FC2 output dtype: {out_dtype}")
-    if (
-        a_dtype_cutlass is not b_dtype_cutlass
-        and out_dtype_cutlass is not cutlass.BFloat16
-    ):
+    if a_dtype_cutlass is not b_dtype_cutlass and out_dtype_cutlass is not cutlass.BFloat16:
         raise ValueError("Mixed activation/weight formats require BF16 FC2 output")
 
     seq_len, topk = token_final_scales.shape
     n = b.shape[1]
-    output_rows = (
-        seq_len if use_fused_finalize else permuted_idx_to_expanded_idx.numel()
-    )
+    output_rows = seq_len if use_fused_finalize else permuted_idx_to_expanded_idx.numel()
     # Atomic fused finalize requires zero-initialized output.
     if out is None:
         allocator = torch.zeros if use_fused_finalize else torch.empty
@@ -671,13 +639,9 @@ def launch_finalize_gemm(
     else:
         expected_out_dtype = cutlass_to_torch_dtype(out_dtype_cutlass)
         if out.shape != (output_rows, n):
-            raise ValueError(
-                f"out must have shape ({output_rows}, {n}), got {tuple(out.shape)}"
-            )
+            raise ValueError(f"out must have shape ({output_rows}, {n}), got {tuple(out.shape)}")
         if out.dtype != expected_out_dtype:
-            raise TypeError(
-                f"out must have dtype {expected_out_dtype}, got {out.dtype}"
-            )
+            raise TypeError(f"out must have dtype {expected_out_dtype}, got {out.dtype}")
         if out.device != a.device:
             raise ValueError(f"out must be on {a.device}, got {out.device}")
         if not out.is_contiguous():

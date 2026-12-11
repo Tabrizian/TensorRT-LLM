@@ -16,7 +16,8 @@ One call routes a decode step's MoE rows over the EP group:
    - ``"finpush"``: ``moex_fin_push`` (FULL, a1f): every receive row's finalized partial (its local
      top-k entries summed in FP32, rounded to BF16) goes to its source's Lamport combine landing row (own rows locally),
      then this rank's tokens are received and their partials reduced: one BF16 rounding more than the base.
-   - ``"rows"`` (B, the default; ``csrc/finrows.cu``): every receive row's local entries' GEMM2 rows go unweighted to the source's
+   - ``"rows"`` (B, the default; ``csrc/finrows.cu``): every receive row's local entries' GEMM2 rows go unweighted to
+     the source's
      landing rows ``t * top_k + k``, and this rank's tokens are received and reduced with the base tail's arithmetic
      (one FP32 FMA per k in k order from +0, one BF16 rounding): the base's rounding points, bit for bit on the same
      GEMM2 rows.
@@ -94,7 +95,9 @@ class Buffers:
     [ep * T_cap] payload rows (H/2 bytes) and scale rows (H/16 bytes), armed with the sentinels; plus this rank's
     receive-id / weight rows, the re-arm mask and the routing scratch (the reference frecv.Buffers)."""
 
-    def __init__(self, ws: torch.Tensor, ep: int, rank: int, tcap: int, hidden: int, top_k: int, mem=None):
+    def __init__(
+        self, ws: torch.Tensor, ep: int, rank: int, tcap: int, hidden: int, top_k: int, mem=None
+    ):
         self.mem = mem  # keeps the MNNVL allocation alive
         self.ws = ws  # [ep, bytes] uint8, rank r's slice = ws[r]
         self.ep, self.rank, self.tcap, self.top_k = ep, rank, tcap, top_k
@@ -114,7 +117,9 @@ class Buffers:
 
     @staticmethod
     def nbytes(ep: int, tcap: int, hidden: int) -> int:
-        return _NUM_BUFFERS * (_align(ep * tcap * (hidden // 2)) + _align(ep * tcap * (hidden // 16)))
+        return _NUM_BUFFERS * (
+            _align(ep * tcap * (hidden // 2)) + _align(ep * tcap * (hidden // 16))
+        )
 
     def arm(self) -> None:
         """Arm this rank's slice (payload words 0x88888888, scale words 0xFFFFFFFF)."""
@@ -176,7 +181,9 @@ class CuteSlot:
     """moe_sort's outputs for one call size m = ep * T, written by frecv's routing CTA
     (the reference frecv.CuteSlot)."""
 
-    def __init__(self, m: int, top_k: int, num_experts: int, num_local: int, tile: int, dev) -> None:
+    def __init__(
+        self, m: int, top_k: int, num_experts: int, num_local: int, tile: int, dev
+    ) -> None:
         from flashinfer.fused_moe.cute_dsl.moe_utils import get_max_num_tiles
 
         e = m * top_k
@@ -189,7 +196,9 @@ class CuteSlot:
         self.p2e = torch.empty(max_tiles * tile, **i32)
         self.total = torch.zeros(1, **i32)
         self.nne = torch.zeros(1, **i32)
-        self.w = torch.empty(e, dtype=torch.float32, device=dev)  # the kernel's weights copy (unused here)
+        self.w = torch.empty(
+            e, dtype=torch.float32, device=dev
+        )  # the kernel's weights copy (unused here)
         self.ntpe = torch.empty(num_experts, **i32)  # tokens per expert (unused here)
         self.rlist = torch.empty(2 * e, **i32)  # the lean routing CTA's (entry, code) list scratch
 
@@ -218,7 +227,11 @@ class Weights:
                 f"P6: MegaMoE SF planes {tuple(sf1.shape)} / {tuple(sf2.shape)} are not the padded blocked "
                 f"[{m1} x {k1}] / [{m2} x {k2}] per slot"
             )
-        if tuple(self.w1.shape) != (e, 2 * inter, hidden // 2) or tuple(self.w2.shape) != (e, hidden, inter // 2):
+        if tuple(self.w1.shape) != (e, 2 * inter, hidden // 2) or tuple(self.w2.shape) != (
+            e,
+            hidden,
+            inter // 2,
+        ):
             raise RuntimeError(
                 f"P6: MegaMoE weights {tuple(self.w1.shape)} / {tuple(self.w2.shape)} are not the natural "
                 f"(slots, N, K/2) storage"
@@ -231,7 +244,9 @@ class Weights:
             raise RuntimeError("P6: convert_sf_to_mma_layout no longer returns a view")
         s_gate = backend.fc31_alpha.data.float()
         # trtllm_exact: alpha [E, 2] = (scaleC, scaleGate); scaleC folds the FC2-input NVFP4 norm const.
-        self.alpha2 = torch.stack([backend.fc1_norm_const.data.float() * s_gate, s_gate], dim=1).contiguous()
+        self.alpha2 = torch.stack(
+            [backend.fc1_norm_const.data.float() * s_gate, s_gate], dim=1
+        ).contiguous()
         self.alpha_fc2 = backend.fc2_alpha.data.float().contiguous()
         self.one = torch.ones(1, dtype=torch.float32, device=self.w1.device)
         self.num_local = e
@@ -244,8 +259,16 @@ def _round(n: int, a: int) -> int:
 class Transport:
     """Per-process P6 state over the EP group (collective construction, every EP rank alike)."""
 
-    def __init__(self, process_group, ep_rank: int, ep_size: int, hidden: int, top_k: int, num_experts: int,
-                 tcap: int = 64):
+    def __init__(
+        self,
+        process_group,
+        ep_rank: int,
+        ep_size: int,
+        hidden: int,
+        top_k: int,
+        num_experts: int,
+        tcap: int = 64,
+    ):
         import torch.distributed as dist
         from flashinfer.comm.mnnvl import MnnvlMemory
         from flashinfer.fused_moe import QuantFormat
@@ -258,9 +281,16 @@ class Transport:
 
         sha = lamport_header_sha256()
         if sha != LAMPORT_SHA256:
-            logger.warning(f"P6: FlashInfer's Lamport header sha256 {sha} is not the validated {LAMPORT_SHA256}")
+            logger.warning(
+                f"P6: FlashInfer's Lamport header sha256 {sha} is not the validated {LAMPORT_SHA256}"
+            )
         self.ep_rank, self.ep_size, self.hidden, self.top_k, self.num_experts = (
-            ep_rank, ep_size, hidden, top_k, num_experts)
+            ep_rank,
+            ep_size,
+            hidden,
+            top_k,
+            num_experts,
+        )
         self.num_local = num_experts // ep_size
         dev = torch.device("cuda", torch.cuda.current_device())
         params = MoEEpCommParams(
@@ -271,7 +301,9 @@ class Transport:
             dtype=torch.bfloat16,
             dispatch_format=QuantFormat.NVFP4,
         )
-        bootstrap = BootstrapConfig(world_size=ep_size, rank=ep_rank, device=dev.index, process_group=process_group)
+        bootstrap = BootstrapConfig(
+            world_size=ep_size, rank=ep_rank, device=dev.index, process_group=process_group
+        )
         config = NVLinkOneSidedConfig(lamport=True, cft=False, lamport_max_tokens=tcap)
         with torch.device("cpu"):
             comm = create_communication(bootstrap, params, backend=config)
@@ -315,9 +347,17 @@ class Transport:
         got = self.slots.get(T)
         if got is None:
             if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(f"P6: no routing slot for {T} tokens per rank before graph capture")
-            got = CuteSlot(self.ep_size * T, self.top_k, self.num_experts, self.num_local, ROUTE_TILE,
-                           self.counters.device)
+                raise RuntimeError(
+                    f"P6: no routing slot for {T} tokens per rank before graph capture"
+                )
+            got = CuteSlot(
+                self.ep_size * T,
+                self.top_k,
+                self.num_experts,
+                self.num_local,
+                ROUTE_TILE,
+                self.counters.device,
+            )
             self.slots[T] = got
         return got
 
@@ -348,9 +388,19 @@ class Transport:
             self.pending = None
 
     # ------------------------------------------------------------------------------------- the chain
-    def forward(self, weights: Weights, beta: int, x_fp4: torch.Tensor, x_sf: torch.Tensor, ids: torch.Tensor,
-                topk_w: torch.Tensor, T: int, out: Optional[torch.Tensor] = None, capture: Optional[dict] = None,
-                fin_delay_cycles: int = 0) -> torch.Tensor:
+    def forward(
+        self,
+        weights: Weights,
+        beta: int,
+        x_fp4: torch.Tensor,
+        x_sf: torch.Tensor,
+        ids: torch.Tensor,
+        topk_w: torch.Tensor,
+        T: int,
+        out: Optional[torch.Tensor] = None,
+        capture: Optional[dict] = None,
+        fin_delay_cycles: int = 0,
+    ) -> torch.Tensor:
         """This rank's ``n = ids.shape[0]`` tokens' routed MoE output [n, H] bf16 (``T`` = tokens per rank of the
         step, the same on every rank; n <= T).
 

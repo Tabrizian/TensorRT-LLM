@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# GLM-5.3 SM103 decode copy of tensorrt_llm/_torch/modules/top_k.py: that shared file keeps its own version; the changes this
+# GLM-5.3 SM103 decode copy of tensorrt_llm/_torch/modules/top_k.py: that shared file keeps its own version; the changes
+# this
 # target's decode needs live in this copy (imports re-pointed at the other copies of this package).
 """Reusable index-selection Top-K module for sparse inference paths."""
 
@@ -235,8 +236,10 @@ class TopK(nn.Module):
                 # zero-work self-sampling launch. Deliberate, no warning.
                 pass
             elif self._selfsampling_prefill_ok(scores):
-                from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk.gvr_topk_decode_self_sampling_host import (
+                from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk.gvr_topk_decode_self_sampling_host import (  # noqa: E501
                     prefill_ready as selfsampling_topk_prefill_ready,
+                )
+                from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk.gvr_topk_decode_self_sampling_host import (  # noqa: E501
                     run_prefill as selfsampling_topk_run_prefill,
                 )
 
@@ -484,8 +487,10 @@ class TopK(nn.Module):
             ):
                 # hint-free k derives from the output width; pin it to the module's k
                 assert output_indices.shape[1] == self.top_k
-                from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk.gvr_topk_decode_self_sampling_host import (
+                from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk.gvr_topk_decode_self_sampling_host import (  # noqa: E501
                     run_varlen as selfsampling_topk_run_varlen,
+                )
+                from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk.gvr_topk_decode_self_sampling_host import (  # noqa: E501
                     varlen_ready as selfsampling_topk_varlen_ready,
                 )
 
@@ -646,7 +651,10 @@ class TopK(nn.Module):
         # schema note), so the tier is eager / CUDA-graph only
         if torch.compiler.is_dynamo_compiling():
             return {}
-        from tensorrt_llm._torch.kernels.blackwell.top_k.gvr_emission import LIST_EMIT_MIN_N, GvrEmissionState
+        from tensorrt_llm._torch.kernels.blackwell.top_k.gvr_emission import (
+            LIST_EMIT_MIN_N,
+            GvrEmissionState,
+        )
 
         if self._gvr_emission_state is None:
             self._gvr_emission_state = GvrEmissionState(

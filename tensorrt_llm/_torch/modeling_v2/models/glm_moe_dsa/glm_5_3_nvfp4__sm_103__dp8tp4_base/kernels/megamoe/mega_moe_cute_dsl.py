@@ -73,9 +73,8 @@ non-1 scales compute correctly.
 from __future__ import annotations
 
 import contextlib
-import importlib
-
 import functools
+import importlib
 import math
 import os
 import weakref
@@ -85,27 +84,22 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import torch
 import torch.distributed as dist
 
-# ``megamoe_activation_sf_bytes_per_row`` lives at module top of the
-# custom-op file (NOT inside its ``IS_MEGAMOE_OP_AVAILABLE`` gate), so
-# it is always importable. The provider / shared-workspace helpers used
-# in ``_alloc_symm_provider`` and ``_ensure_local_staging`` ARE inside
-# that gate and therefore stay lazy at the call site.
-from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.cute_dsl_megamoe_custom_op import (
-    _SM107_GENPHASE_MAX_TOKENS_PER_RANK,
-    _megamoe_ugpu_die_smid_mask,
-    megamoe_activation_sf_bytes_per_row,
-)
-from tensorrt_llm._utils import get_sm_version, is_sm_100f
-from tensorrt_llm.logger import logger
-from tensorrt_llm.math_utils import ceil_div, pad_up
-from tensorrt_llm.models.modeling_utils import QuantAlgo
-
 from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.model_config import _DEEPSEEK_V4_ARCHITECTURES as _V4_ARCHITECTURES
 from tensorrt_llm._torch.model_config import _DEEPSEEK_V41_ARCHITECTURES as _V41_ARCHITECTURES
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.utils import ActivationType, AuxStreamType, Fp4QuantizedTensor
+
+# ``megamoe_activation_sf_bytes_per_row`` lives at module top of the
+# custom-op file (NOT inside its ``IS_MEGAMOE_OP_AVAILABLE`` gate), so
+# it is always importable. The provider / shared-workspace helpers used
+# in ``_alloc_symm_provider`` and ``_ensure_local_staging`` ARE inside
+# that gate and therefore stay lazy at the call site.
+from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.cute_dsl_megamoe_custom_op import (  # noqa: E501
+    _SM107_GENPHASE_MAX_TOKENS_PER_RANK,
+    _megamoe_ugpu_die_smid_mask,
+    megamoe_activation_sf_bytes_per_row,
+)
 from tensorrt_llm._torch.moe.fused_moe import padding_rows
 from tensorrt_llm._torch.moe.fused_moe.activation import (
     DEFAULT_MOE_ACTIVATION,
@@ -113,7 +107,10 @@ from tensorrt_llm._torch.moe.fused_moe.activation import (
     MoEActivation,
     MoEActivationSupport,
 )
-from tensorrt_llm._torch.moe.fused_moe.impl_base import MoEImplBase, apply_moe_impl_construction_state
+from tensorrt_llm._torch.moe.fused_moe.impl_base import (
+    MoEImplBase,
+    apply_moe_impl_construction_state,
+)
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     MoEDeployment,
     MoEEligibility,
@@ -125,10 +122,11 @@ from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
 )
 from tensorrt_llm._torch.moe.fused_moe.impl_environment import MoEDep
 from tensorrt_llm._torch.moe.fused_moe.impl_identity import MoEImplDescriptor, MoEImplId
-from tensorrt_llm._torch.moe.fused_moe.interface import MoESchedulerKind, MoEWeightLoadingMode, _reject
-from tensorrt_llm._torch.moe.fused_moe.moe_warmup_placement import RouteCounters
-from tensorrt_llm._torch.moe.fused_moe.quantization import NVFP4MegaMoECuteDslMethod
-from tensorrt_llm._torch.moe.fused_moe.routing import BaseMoeRoutingMethod, DeepSeekV3MoeRoutingMethod
+from tensorrt_llm._torch.moe.fused_moe.interface import (
+    MoESchedulerKind,
+    MoEWeightLoadingMode,
+    _reject,
+)
 from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import (
     build_shared_expert_weights,
     mxfp8_quantize_megamoe,
@@ -139,9 +137,22 @@ from tensorrt_llm._torch.moe.fused_moe.mega_moe.ugpu_weights import (
     LocalizedMegaMoEWeights,
     localize_megamoe_weights,
 )
+from tensorrt_llm._torch.moe.fused_moe.moe_warmup_placement import RouteCounters
+from tensorrt_llm._torch.moe.fused_moe.quantization import NVFP4MegaMoECuteDslMethod
+from tensorrt_llm._torch.moe.fused_moe.routing import (
+    BaseMoeRoutingMethod,
+    DeepSeekV3MoeRoutingMethod,
+)
+from tensorrt_llm._torch.utils import ActivationType, AuxStreamType, Fp4QuantizedTensor
+from tensorrt_llm._utils import get_sm_version, is_sm_100f
+from tensorrt_llm.logger import logger
+from tensorrt_llm.math_utils import ceil_div, pad_up
+from tensorrt_llm.models.modeling_utils import QuantAlgo
 
 if IS_CUTLASS_DSL_AVAILABLE:
-    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.dsv4_route_quant import dsv4_route_nvfp4_quant
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.dsv4_route_quant import (  # noqa: E501
+        dsv4_route_nvfp4_quant,
+    )
     from tensorrt_llm._torch.moe.kernels.blackwell.megamoe_stage_inputs import stage_megamoe_inputs
 
 __all__ = [
@@ -162,7 +173,6 @@ __all__ = [
 _DEEPSEEK_V4_ARCHITECTURES = _V4_ARCHITECTURES | _V41_ARCHITECTURES
 
 
-
 #: Called (no arguments) right after the fused route + quant launch is enqueued; the GLM-5.3 DP8xTP4 target sets it
 #: to record an event there so its shared expert's aux stream starts only once the dispatch's CTAs are resident.
 POST_ROUTE_QUANT_HOOK = None
@@ -176,6 +186,7 @@ def _sigmoid_bias_selection(routing_method) -> bool:
         return False
     impl = routing_method.routing_impl
     return bool(impl.is_fused and impl.n_group == 1 and impl.topk_group == 1)
+
 
 def _warn_shared_expert_fusion_ignored(reason: str) -> None:
     logger.warning_once(
@@ -294,7 +305,7 @@ def is_megamoe_cute_dsl_runtime_available() -> Tuple[bool, Optional[str]]:
             return False, reason
 
     try:
-        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.megamoe_kernels import (  # noqa: F401
+        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.megamoe_kernels import (  # noqa: F401, E501
             BlackwellInferenceMegaMoE,
             RubinInferenceGenphaseMegaMoE,
             RubinInferenceLocalMegaMoE,
@@ -1294,7 +1305,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     def _use_in_kernel_fc2_reduce(self, max_tokens_per_rank: int) -> bool:
         if get_sm_version() != 107 or self.combine_format != "bf16":
             return False
-        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.cute_dsl_megamoe_custom_op import (
+        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.cute_dsl_megamoe_custom_op import (  # noqa: E501
             _sm107_use_in_kernel_fc2_reduce,
         )
 
@@ -1310,7 +1321,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         makes only the first layer pay. Raises MegaMoeCuteDslUnavailable when
         no ProcessGroup is available (hard error for multi-rank).
         """
-        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.cute_dsl_megamoe_custom_op import (
+        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.cute_dsl_megamoe_custom_op import (  # noqa: E501
             get_megamoe_symm_provider,
             query_megamoe_kernel_properties,
         )
@@ -1902,7 +1913,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             )
             # Shared-workspace probe lives behind ``IS_MEGAMOE_OP_AVAILABLE``
             # in cute_dsl_megamoe_custom_op so the import stays lazy.
-            from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.cute_dsl_megamoe_custom_op import (
+            from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.cute_dsl_megamoe_custom_op import (  # noqa: E501
                 query_megamoe_kernel_properties,
             )
 
@@ -2121,7 +2132,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # op for tuning-mode profiling launches; cleared in the ``finally`` so
         # a later same-process call for a different shape never sees a stale
         # scratch (ownership: see ``_profiling_scratch_provider_ref``).
-        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.cute_dsl_megamoe_custom_op import (
+        from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.cute_dsl_megamoe_custom_op import (  # noqa: E501
             run_glm53_cute_dsl_megamoe_nvfp4_blackwell,
             set_active_megamoe_cute_buffer_cache,
             set_active_megamoe_cute_weight_cache,
@@ -2147,7 +2158,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 # must never allocate the multi-GiB scratch. It runs in the
                 # op's profiling pre-hook (where the collective rendezvous is
                 # lockstep-safe) and refreshes this module's weakref.
-                from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.cute_dsl_megamoe_custom_op import (
+                from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.cute_dsl_megamoe_custom_op import (  # noqa: E501
                     get_megamoe_profiling_scratch,
                 )
 
@@ -2280,7 +2291,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             set_active_megamoe_cute_weight_cache(None)
             set_active_megamoe_cute_buffer_cache(None)
         if skip_topk_reduce:
-            from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.cute_dsl_megamoe_custom_op import (
+            from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.cute_dsl_megamoe_custom_op import (  # noqa: E501
                 take_megamoe_skipped_topk_reduce_plane,
             )
 
@@ -2605,7 +2616,11 @@ def _chain_profiling_scratch_release() -> None:
 
     stock_release = getattr(stock_op, "release_megamoe_profiling_scratch", None)
     glm53_release = getattr(glm53_op, "release_megamoe_profiling_scratch", None)
-    if stock_release is None or glm53_release is None or getattr(stock_release, "glm53_chained", False):
+    if (
+        stock_release is None
+        or glm53_release is None
+        or getattr(stock_release, "glm53_chained", False)
+    ):
         return
 
     def release_megamoe_profiling_scratch() -> None:
@@ -2632,12 +2647,16 @@ def glm53_megamoe_construction():
     ).TrtllmCutedslMegaMoeNvfp4Impl
     stock_resolve = moe_resolution.resolve_moe_cls
     patched = (moe_resolution, create_moe_module)
-    stale = [m.__name__ for m in patched if getattr(m, "resolve_moe_cls", None) is not stock_resolve]
+    stale = [
+        m.__name__ for m in patched if getattr(m, "resolve_moe_cls", None) is not stock_resolve
+    ]
     if stale:
         raise RuntimeError(f"GLM-5.3 MegaMoE: resolve_moe_cls is not the stock resolver in {stale}")
     stock_accepted = create_moe_module.MegaMoECuteDsl
     if stock_accepted is not stock_cls:
-        raise RuntimeError(f"GLM-5.3 MegaMoE: create_moe.MegaMoECuteDsl is {stock_accepted!r}, not the stock impl")
+        raise RuntimeError(
+            f"GLM-5.3 MegaMoE: create_moe.MegaMoECuteDsl is {stock_accepted!r}, not the stock impl"
+        )
 
     def resolve_moe_cls(model_config, **kwargs):
         cls = stock_resolve(model_config, **kwargs)

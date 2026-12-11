@@ -60,8 +60,8 @@ from cutlass.cutlass_dsl import dsl_user_op
 
 # Re-export all shared utilities so existing imports continue to work
 from flashinfer.fused_moe.cute_dsl.common.kernel_utils import (  # noqa: F401
-    _Pointer,
     _nvvm_fmin_needs_res,
+    _Pointer,
     atomic_add_func,
     f32_reciprocal,
     fmin,
@@ -77,7 +77,6 @@ from flashinfer.fused_moe.cute_dsl.common.kernel_utils import (  # noqa: F401
     vectorized_atomic_add_bf16x8,
     vectorized_atomic_add_fp32x2,
 )
-
 
 # ============================================================================
 # Blackwell-specific functions
@@ -105,9 +104,7 @@ def tma_gather4(
     descriptor_type = _cute_ir.PtrType.get(
         _cute_nvgpu_ir.TmaDescriptorTiledType.get(), AddressSpace.generic, 64
     )
-    descriptor = _cute_nvgpu_ir.get_tma_desc_addr(
-        descriptor_type, executable, loc=loc, ip=ip
-    )
+    descriptor = _cute_nvgpu_ir.get_tma_desc_addr(descriptor_type, executable, loc=loc, ip=ip)
     barrier = cutlass.Int32(mbarrier.toint())
     if cta_group == 2:
         # Both CTAs' completion bytes belong to the leader's barrier.
@@ -118,16 +115,12 @@ def tma_gather4(
         cutlass.Int32(destination.toint()).ir_value(loc=loc, ip=ip),
         descriptor.toint().ir_value(loc=loc, ip=ip),
         barrier.ir_value(loc=loc, ip=ip),
-        *[
-            cutlass.Int32(value).ir_value(loc=loc, ip=ip)
-            for value in (k, r0, r1, r2, r3)
-        ],
+        *[cutlass.Int32(value).ir_value(loc=loc, ip=ip) for value in (k, r0, r1, r2, r3)],
     ]
     constraints = "r,l,r,r,r,r,r,r"
     scope = "cluster" if cta_group == 2 or mcast_mask is not None else "cta"
     asm = (
-        f"cp.async.bulk.tensor.2d.shared::{scope}.global.tile::gather4."
-        "mbarrier::complete_tx::bytes"
+        f"cp.async.bulk.tensor.2d.shared::{scope}.global.tile::gather4.mbarrier::complete_tx::bytes"
     )
     arguments = "[$0], [$1, {$3, $4, $5, $6, $7}], [$2]"
     if mcast_mask is not None:

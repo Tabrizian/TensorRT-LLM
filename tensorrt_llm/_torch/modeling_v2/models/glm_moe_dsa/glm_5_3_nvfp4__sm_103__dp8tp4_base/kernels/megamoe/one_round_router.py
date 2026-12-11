@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# GLM-5.3 SM103 decode copy of tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/communication/nvlink_domain/one_round_router.py: that shared file keeps its own version; the changes this
+# GLM-5.3 SM103 decode copy of
+# tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/communication/nvlink_domain/one_round_router.py: that shared file
+# keeps its own version; the changes this
 # target's decode needs live in this copy (imports re-pointed at the other copies of this package).
 
 """One-round push dispatch for small buckets of the pull-dispatch MegaMoE (SM100 / SM103).
@@ -68,15 +70,30 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.typing import AddressSpace
 from cutlass.cutlass_dsl import Int32, Int64, T, dsl_user_op
 
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.api import (
+    ImplDesc,
+    KernelComponent,
+    OptionalRequirement,
+    ProblemDesc,
+)
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.nvlink_domain.symmetric_buffer import (
+    SymmetricBufferDevice,
+)
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.token_protocol import (
+    TokenSrcMetadata,
+)
 from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.device_workspace import DeviceWorkspace
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.dsl_helpers import smem_exclusive_prefix
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.ptx_helpers import nanosleep, stg_b64, stg_f32
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.dsl_helpers import (
+    smem_exclusive_prefix,
+)
+from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.ptx_helpers import (
+    nanosleep,
+    stg_b64,
+    stg_f32,
+)
 from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.smem_workspace import SmemWorkspace
 from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.utils import ceil_div, round_up
 from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.quant_def import QuantKind
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.token_protocol import TokenSrcMetadata
-from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.nvlink_domain.symmetric_buffer import SymmetricBufferDevice
 
 
 @dsl_user_op
@@ -465,7 +482,9 @@ class _OneRoundRouter(KernelComponent):
             )
         # The fenced sort waits on one counter per (source rank, source CTA) chunk, one thread each; the tagged sort
         # loops over up to sort_max_chunk_rounds chunks per thread.
-        chunk_capacity = self.threads_per_cta * (self.sort_max_chunk_rounds if self.tagged_routes else 1)
+        chunk_capacity = self.threads_per_cta * (
+            self.sort_max_chunk_rounds if self.tagged_routes else 1
+        )
         if self.world_size * self.one_round_cta_count > chunk_capacity:
             raise NotImplementedError(
                 f"world_size * one_round_cta_count must be at most {chunk_capacity} "
@@ -1184,7 +1203,9 @@ class _OneRoundRouter(KernelComponent):
         rows = cute.make_rmem_tensor((self.token_rounds * row_words,), cutlass.Int32)
         low_masks = cute.make_rmem_tensor((self.token_rounds,), cutlass.Int32)
         high_masks = cute.make_rmem_tensor((self.token_rounds,), cutlass.Int32)
-        ll_tag = Int64((epoch & Int32(self.ll_tag_epoch_mask)) | Int32(self.ll_tag_mark)) << Int64(48)
+        ll_tag = Int64((epoch & Int32(self.ll_tag_epoch_mask)) | Int32(self.ll_tag_mark)) << Int64(
+            48
+        )
 
         for token_round in cutlass.range_constexpr(self.token_rounds):
             token = global_warp_idx + Int32(token_round * self.global_warp_count)
@@ -1225,7 +1246,11 @@ class _OneRoundRouter(KernelComponent):
                 for slot in cutlass.range_constexpr(self.topk):
                     slot_valid = Int32(cute.arch.shuffle_sync(Int32(lane_valid), Int32(slot)))
                     slot_destination = Int32(cute.arch.shuffle_sync(destination, Int32(slot)))
-                    if (Int32(slot) < lane_idx) & (slot_valid != Int32(0)) & (slot_destination == destination):
+                    if (
+                        (Int32(slot) < lane_idx)
+                        & (slot_valid != Int32(0))
+                        & (slot_destination == destination)
+                    ):
                         carrier = Int32(0)
 
                 if lane_valid:
@@ -1376,11 +1401,15 @@ class _OneRoundRouter(KernelComponent):
                 published = Int32(0)
                 if lane_idx == Int32(0):
                     published = _ld_relaxed_sys_s32(count_address + Int64(chunk) * Int64(4))
-                    while ((published & epoch_mask) != epoch_tag) | ((published & count_mask) == Int32(0)):
+                    while ((published & epoch_mask) != epoch_tag) | (
+                        (published & count_mask) == Int32(0)
+                    ):
                         nanosleep(self.wait_sleep_cycles)
                         published = _ld_relaxed_sys_s32(count_address + Int64(chunk) * Int64(4))
                 cute.arch.sync_warp()
-                record_count = (Int32(cute.arch.shuffle_sync(published, Int32(0))) & count_mask) - Int32(1)
+                record_count = (
+                    Int32(cute.arch.shuffle_sync(published, Int32(0))) & count_mask
+                ) - Int32(1)
                 chunk_address = records_address + Int64(chunk) * Int64(self.records_per_chunk * 8)
                 for record_round in cutlass.range_constexpr(ceil_div(self.records_per_chunk, 32)):
                     index = Int32(record_round * 32) + lane_idx
@@ -1416,11 +1445,15 @@ class _OneRoundRouter(KernelComponent):
         ``token_in`` reads, and zero the LL words."""
         ll_tag = (tag & Int32(self.ll_tag_epoch_mask)) | Int32(self.ll_tag_mark)
         row = Int64(source) * Int64(self.max_tokens_per_rank) + Int64(token)
-        ll_row = device_workspace.ptr(self.plane_ll_region).toint() + row * Int64(self.ll_row_words * 8)
+        ll_row = device_workspace.ptr(self.plane_ll_region).toint() + row * Int64(
+            self.ll_row_words * 8
+        )
         activation_row = device_workspace.ptr(self.plane_activation_region).toint() + row * Int64(
             self.bytes_per_token
         )
-        sf_row = device_workspace.ptr(self.plane_activation_sf_region).toint() + row * Int64(self.sf_row_bytes)
+        sf_row = device_workspace.ptr(self.plane_activation_sf_region).toint() + row * Int64(
+            self.sf_row_bytes
+        )
         words = cute.make_rmem_tensor((self.ll_triple_rounds * 2,), cutlass.Int64)
         # Every load goes out at once; a retry re-reads only the triples without this call's tag in both words.
         pending = Int32(0)
@@ -1463,10 +1496,14 @@ class _OneRoundRouter(KernelComponent):
                 _stg_b32(address, Int32(w0 & Int64(0xFFFFFFFF)))
                 _stg_b32(
                     address + Int64(4),
-                    Int32(((w0 >> Int64(32)) & Int64(0xFFFF)) | ((w1 & Int64(0xFFFF)) << Int64(16))),
+                    Int32(
+                        ((w0 >> Int64(32)) & Int64(0xFFFF)) | ((w1 & Int64(0xFFFF)) << Int64(16))
+                    ),
                 )
                 _stg_b32(address + Int64(8), Int32((w1 >> Int64(16)) & Int64(0xFFFFFFFF)))
-                _stg_v4_b32(ll_row + Int64(triple) * Int64(16), Int32(0), Int32(0), Int32(0), Int32(0))
+                _stg_v4_b32(
+                    ll_row + Int64(triple) * Int64(16), Int32(0), Int32(0), Int32(0), Int32(0)
+                )
 
     @cute.jit
     def _sort_tagged(
@@ -1524,7 +1561,9 @@ class _OneRoundRouter(KernelComponent):
         for chunk_round in cutlass.range_constexpr(rounds):
             chunk = Int32(chunk_round * self.threads_per_cta) + thread_idx
             if chunk < Int32(self.chunk_count):
-                published[chunk_round] = _ld_relaxed_sys_s32(count_address + Int64(chunk) * Int64(4))
+                published[chunk_round] = _ld_relaxed_sys_s32(
+                    count_address + Int64(chunk) * Int64(4)
+                )
         for chunk_round in cutlass.range_constexpr(rounds):
             chunk = Int32(chunk_round * self.threads_per_cta) + thread_idx
             if chunk < Int32(self.chunk_count):
@@ -1532,7 +1571,9 @@ class _OneRoundRouter(KernelComponent):
                     (published[chunk_round] & count_mask) == Int32(0)
                 ):
                     nanosleep(self.wait_sleep_cycles)
-                    published[chunk_round] = _ld_relaxed_sys_s32(count_address + Int64(chunk) * Int64(4))
+                    published[chunk_round] = _ld_relaxed_sys_s32(
+                        count_address + Int64(chunk) * Int64(4)
+                    )
                 record_counts[chunk_round] = (published[chunk_round] & count_mask) - Int32(1)
         # Every kept load of every chunk goes out at once; a retry re-reads only the words still without this
         # call's tag.
@@ -1545,7 +1586,9 @@ class _OneRoundRouter(KernelComponent):
                     kept_records[chunk_round * keep + slot] = _ld_relaxed_sys_b64(
                         chunk_address + Int64(slot * 8)
                     )
-                    if (Int32(kept_records[chunk_round * keep + slot] >> Int64(32)) & tag_mask) != tag:
+                    if (
+                        Int32(kept_records[chunk_round * keep + slot] >> Int64(32)) & tag_mask
+                    ) != tag:
                         pending = Int32(1)
         while pending != Int32(0):
             nanosleep(self.wait_sleep_cycles)
@@ -1555,11 +1598,16 @@ class _OneRoundRouter(KernelComponent):
                 chunk_address = records_address + Int64(chunk) * Int64(self.records_per_chunk * 8)
                 for slot in cutlass.range_constexpr(keep):
                     if Int32(slot) < record_counts[chunk_round]:
-                        if (Int32(kept_records[chunk_round * keep + slot] >> Int64(32)) & tag_mask) != tag:
+                        if (
+                            Int32(kept_records[chunk_round * keep + slot] >> Int64(32)) & tag_mask
+                        ) != tag:
                             kept_records[chunk_round * keep + slot] = _ld_relaxed_sys_b64(
                                 chunk_address + Int64(slot * 8)
                             )
-                            if (Int32(kept_records[chunk_round * keep + slot] >> Int64(32)) & tag_mask) != tag:
+                            if (
+                                Int32(kept_records[chunk_round * keep + slot] >> Int64(32))
+                                & tag_mask
+                            ) != tag:
                                 pending = Int32(1)
         for chunk_round in cutlass.range_constexpr(rounds):
             chunk = Int32(chunk_round * self.threads_per_cta) + thread_idx
@@ -1672,7 +1720,9 @@ class _OneRoundRouter(KernelComponent):
         # metadata_ready. The unpackers also read the routes, so they are zeroed only after it.
         if thread_idx == Int32(0):
             unpack_done = device_workspace.ptr(self.unpack_done_region)
-            while cute.arch.load(unpack_done, Int32, sem="acquire", scope="gpu") != Int32(self.one_round_cta_count):
+            while cute.arch.load(unpack_done, Int32, sem="acquire", scope="gpu") != Int32(
+                self.one_round_cta_count
+            ):
                 nanosleep(self.wait_sleep_cycles)
         cute.arch.sync_warp()
         cute.arch.sync_threads()

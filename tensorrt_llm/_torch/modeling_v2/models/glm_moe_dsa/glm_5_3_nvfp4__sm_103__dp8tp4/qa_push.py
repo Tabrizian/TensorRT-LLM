@@ -884,7 +884,9 @@ class MlaANormPollV2Kernel(MlaANormKernel):
 
         smem = cutlass.utils.SmemAllocator()
         reduction_buffer = smem.allocate_tensor(Float32, cute.make_layout((1, 1)), byte_alignment=4)
-        sStamp = smem.allocate_tensor(Int64, cute.make_layout((_P4B_STAMP_WORDS,)), byte_alignment=8)
+        sStamp = smem.allocate_tensor(
+            Int64, cute.make_layout((_P4B_STAMP_WORDS,)), byte_alignment=8
+        )
         if cutlass.const_expr(STAMPS):
             if tidx == Int32(64):
                 sStamp[0] = gt._x_now()
@@ -933,7 +935,9 @@ class MlaANormPollV2Kernel(MlaANormKernel):
             if tidx == Int32(64):
                 sStamp[1] = gt._x_now()
 
-        base = (slot * Int64(WORLD) + Int64(owner)) * numel_i64 + Int64(local_row) * Int64(row_width)
+        base = (slot * Int64(WORLD) + Int64(owner)) * numel_i64 + Int64(local_row) * Int64(
+            row_width
+        )
         if warp_idx == 2:
             if cutlass.const_expr(DELAY > 0):
                 if row % Int32(2) == Int32(1):
@@ -975,7 +979,10 @@ class MlaANormPollV2Kernel(MlaANormKernel):
                         sStamp[4] = gt._x_now()
                 for b in cutlass.range_constexpr(q_blocks):
                     vals = local.load(
-                        base + Int64((lane + b * 32) * _VEC), _VEC, alignment=_ALIGN, is_volatile=True
+                        base + Int64((lane + b * 32) * _VEC),
+                        _VEC,
+                        alignment=_ALIGN,
+                        is_volatile=True,
                     )
                     for i in cutlass.range_constexpr(_VEC):
                         x_vec[i, b] = vals[i]
@@ -1045,9 +1052,7 @@ class MlaANormPollV2Kernel(MlaANormKernel):
                     for i in cutlass.range_constexpr(_VEC):
                         pe_vec[i] = vals[i]
             else:
-                kv_all = cutlass.Array(
-                    cutlass.BFloat16, (kv_blocks + 1) * _VEC, alignment=_ALIGN
-                )
+                kv_all = cutlass.Array(cutlass.BFloat16, (kv_blocks + 1) * _VEC, alignment=_ALIGN)
                 ready = cutlass.Boolean(False)
                 while not ready:
                     ready = cutlass.Boolean(True)
@@ -1108,9 +1113,7 @@ class MlaANormPollV2Kernel(MlaANormKernel):
                 own_flag = Int64(0)
                 if own:
                     own_flag = Int64(1)
-                sStamp[10] = (
-                    Int64(row) + own_flag * Int64(65536) + Int64(grid_x) * Int64(1 << 32)
-                )
+                sStamp[10] = Int64(row) + own_flag * Int64(65536) + Int64(grid_x) * Int64(1 << 32)
                 sStamp[13] = Int64(LOCAL_RANK)
                 _p4b_write_stamps(stamp_addr, sStamp, grid_x, row)
 
@@ -1182,7 +1185,9 @@ class MlaANormPollStampKernel(MlaANormKernel):
 
         smem = cutlass.utils.SmemAllocator()
         reduction_buffer = smem.allocate_tensor(Float32, cute.make_layout((1, 1)), byte_alignment=4)
-        sStamp = smem.allocate_tensor(Int64, cute.make_layout((_P4B_STAMP_WORDS,)), byte_alignment=8)
+        sStamp = smem.allocate_tensor(
+            Int64, cute.make_layout((_P4B_STAMP_WORDS,)), byte_alignment=8
+        )
         if tidx == Int32(0):
             sStamp[0] = gt._x_now()
         bf16_atom = cute.make_copy_atom(
@@ -1544,7 +1549,12 @@ def mla_a_norm_poll(
         variant = "v1s"
     if variant == "v1":
         kernel = _compile_norm(
-            q_width, kv_width, rope_width, workspace.rank_in_group, workspace.world, bool(enable_pdl)
+            q_width,
+            kv_width,
+            rope_width,
+            workspace.rank_in_group,
+            workspace.world,
+            bool(enable_pdl),
         )
         kernel(
             workspace.buffer,

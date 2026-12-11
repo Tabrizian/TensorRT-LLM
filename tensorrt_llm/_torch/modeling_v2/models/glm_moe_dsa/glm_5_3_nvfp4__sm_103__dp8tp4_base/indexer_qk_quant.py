@@ -256,7 +256,11 @@ class IndexerQKQuantKernel:
     """RoPE + FP8 quantization of the indexer query heads and key, head-weight scaling and the K-cache write."""
 
     def __init__(
-        self, ue8m0: bool, ln_tree: int = LN_TREE_NONE, write_key: bool = False, key_only: bool = False
+        self,
+        ue8m0: bool,
+        ln_tree: int = LN_TREE_NONE,
+        write_key: bool = False,
+        key_only: bool = False,
     ):
         self.ue8m0 = ue8m0
         self.ln_tree = ln_tree
@@ -694,7 +698,12 @@ def indexer_qk_quant(
             raise ValueError("key_out must be contiguous BF16 [M, 128]")
         kout = key_out if key_out is not None else _dummy(q.device, torch.bfloat16)
     kernel = _compile(
-        bool(ue8m0), positions.dtype, bool(enable_pdl), int(ln_tree), key_out is not None, bool(key_only)
+        bool(ue8m0),
+        positions.dtype,
+        bool(enable_pdl),
+        int(ln_tree),
+        key_out is not None,
+        bool(key_only),
     )
     kernel(
         q,

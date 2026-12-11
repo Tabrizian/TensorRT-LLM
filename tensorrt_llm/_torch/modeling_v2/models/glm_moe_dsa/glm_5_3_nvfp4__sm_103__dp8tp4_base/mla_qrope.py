@@ -336,10 +336,18 @@ def _absorption_big(
 ):
     num_tokens = q.shape[0]
     heads, width = self.num_heads_tp, self.kv_lora_rank + self.qk_rope_head_dim
-    q_nope, q_pe = q.view([-1, heads, self.qk_head_dim]).split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-    cu_q_seqlens, cu_kv_seqlens, fmha_scheduler_counter, mla_bmm1_scale, mla_bmm2_scale, quant_q_buffer, fused_q = (
-        kvh.bufs
+    q_nope, q_pe = q.view([-1, heads, self.qk_head_dim]).split(
+        [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
     )
+    (
+        cu_q_seqlens,
+        cu_kv_seqlens,
+        fmha_scheduler_counter,
+        mla_bmm1_scale,
+        mla_bmm2_scale,
+        quant_q_buffer,
+        fused_q,
+    ) = kvh.bufs
     num_seqs = attn_metadata.num_seqs
     rows_per_seq = num_tokens // num_seqs
     kv_lens = attn_metadata.kv_lens_cuda_runtime[:num_seqs]

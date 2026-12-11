@@ -342,7 +342,8 @@ _P6_SELFCHECK = False
 # P4B (vprof/P4B.md; v2 by default): the q_a push's polling MLA-A norm variant. "v1" = today's MlaANormPollKernel;
 # "v2" = qa_push.MlaANormPollV2Kernel: the slot signal / arrival / previous-slot clear on a third warp before any data,
 # peer rows polled with every vector load in flight and without a PDL wait (own rows keep it). Same outputs bit for bit
-# (the norm arithmetic and lane geometry are v1's). Read at each P4 front call; TLLM_D8_SWITCHES="_P4B_NORM=v1" restores v1.
+# (the norm arithmetic and lane geometry are v1's). Read at each P4 front call; TLLM_D8_SWITCHES="_P4B_NORM=v1" restores
+# v1.
 _P4B_NORM = "v2"
 # P4B stamps (measurement only; never on in a counted run): the P4 norm writes %globaltimer phase records per CTA into
 # per-row-count rings (P4B_STAMP_ROWS, default 21,28,35,42,56; v1 runs its stamped copy MlaANormPollStampKernel);
@@ -449,7 +450,10 @@ _p2_state = {"in_front": False, "q": {}, "attn": {}, "stats": {}, "logged": set(
 
 
 def _p2_report():
-    print(f"[P2 ORACLE] rank {_p3_rank()}: mode {_P2_CHAIN_ORACLE!r} counts {_p2_state['stats']}", flush=True)
+    print(
+        f"[P2 ORACLE] rank {_p3_rank()}: mode {_P2_CHAIN_ORACLE!r} counts {_p2_state['stats']}",
+        flush=True,
+    )
 
 
 def _p2_count(kind):
@@ -457,7 +461,9 @@ def _p2_count(kind):
     s[kind] = s.get(kind, 0) + 1
     if kind not in _p2_state["logged"]:
         _p2_state["logged"].add(kind)
-        print(f"[P2 ORACLE] rank {_p3_rank()}: mode {_P2_CHAIN_ORACLE!r} first '{kind}'", flush=True)
+        print(
+            f"[P2 ORACLE] rank {_p3_rank()}: mode {_P2_CHAIN_ORACLE!r} first '{kind}'", flush=True
+        )
 
 
 def _p2_tile(src: torch.Tensor, rows: int) -> torch.Tensor:
@@ -513,7 +519,15 @@ def _p2_install_front():
 
 
 def _p2_forward_absorption_generation(
-    self, q, compressed_kv, k_pe, attn_metadata, output, position_ids=None, latent_cache=None, **kwargs
+    self,
+    q,
+    compressed_kv,
+    k_pe,
+    attn_metadata,
+    output,
+    position_ids=None,
+    latent_cache=None,
+    **kwargs,
 ):
     """``MLA.forward_absorption_generation`` (FP8 KV, BF16 w_uk / w_uv, no Helix) under the P2 oracle."""
     from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
@@ -639,7 +653,10 @@ def _p2_install(model) -> int:
         import atexit
 
         atexit.register(_p2_report)
-    print(f"[P2 ORACLE] rank {_p3_rank()}: mode {_P2_CHAIN_ORACLE!r} on {count} trunk MLA modules", flush=True)
+    print(
+        f"[P2 ORACLE] rank {_p3_rank()}: mode {_P2_CHAIN_ORACLE!r} on {count} trunk MLA modules",
+        flush=True,
+    )
     return count
 
 
@@ -1090,7 +1107,9 @@ def _p6_moe(self, target, x: torch.Tensor, counts):
     st = target.p6_state()
     if st is None or T > st.tcap:
         return None
-    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.dsv4_route_quant import dsv4_route_nvfp4_quant
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.megamoe.dsv4_route_quant import (  # noqa: E501
+        dsv4_route_nvfp4_quant,
+    )
 
     from ..glm_5_3_nvfp4__sm_103__dp8tp4_base import modeling as dm
 
@@ -1459,10 +1478,14 @@ class ModelingV2Glm53Nvfp4Sm103Dp8Tp4(ModelingV2Glm53Nvfp4Sm103Dep16MegaMoe):
 
                 from . import mla_qrope_group as _rq2
 
-                print(f"[Q-RQ2u] rank {_p3_rank()}: RQ2 on {rq2} MLA modules, rows <= {_rq2.ROWS_MAX}", flush=True)
+                print(
+                    f"[Q-RQ2u] rank {_p3_rank()}: RQ2 on {rq2} MLA modules, rows <= {_rq2.ROWS_MAX}",
+                    flush=True,
+                )
                 atexit.register(
                     lambda: print(
-                        f"[Q-RQ2u] rank {_p3_rank()}: stats {_rq2._STATS} checked {_rq2._CHECKED}", flush=True
+                        f"[Q-RQ2u] rank {_p3_rank()}: stats {_rq2._STATS} checked {_rq2._CHECKED}",
+                        flush=True,
                     )
                 )
         if _P2_CHAIN_ORACLE:
@@ -1473,7 +1496,11 @@ class ModelingV2Glm53Nvfp4Sm103Dp8Tp4(ModelingV2Glm53Nvfp4Sm103Dep16MegaMoe):
             from . import qchain_attn as _qc
 
             qc_n = _qc.install(self, _QCHAIN, _QCHAIN_CLUSTER, rows_max=_QCHAIN_ROWS)
-            print(f"[Q-P2] rank {_p3_rank()}: qchain mode {_QCHAIN} C{_QCHAIN_CLUSTER} rows <= {_qc.ROWS_MAX} on {qc_n} MLA modules", flush=True)
+            print(
+                f"[Q-P2] rank {_p3_rank()}: qchain mode {_QCHAIN} C{_QCHAIN_CLUSTER} rows <= {_qc.ROWS_MAX} "
+                f"on {qc_n} MLA modules",
+                flush=True,
+            )
             atexit.register(
                 lambda: print(
                     f"[Q-P2] rank {_p3_rank()}: stats {_qc.STATS} qb_bitwise {_qc._QB_OK} checked {_qc._rq2._CHECKED}",

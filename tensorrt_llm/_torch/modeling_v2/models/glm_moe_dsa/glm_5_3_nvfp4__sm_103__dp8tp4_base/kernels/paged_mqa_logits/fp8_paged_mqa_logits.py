@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# GLM-5.3 SM103 decode copy of tensorrt_llm/_torch/attention/kernels/blackwell/paged_mqa_logits/fp8_paged_mqa_logits.py: that shared file keeps its own version; the changes this
+# GLM-5.3 SM103 decode copy of tensorrt_llm/_torch/attention/kernels/blackwell/paged_mqa_logits/fp8_paged_mqa_logits.py:
+# that shared file keeps its own version; the changes this
 # target's decode needs live in this copy (imports re-pointed at the other copies of this package).
 """
 CuTe DSL FP8 paged MQA logits kernel for Blackwell (SM100).
@@ -132,7 +133,11 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import BaseDSL, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.mqa_logits_util import atom_token_offset, atom_tokens_after, is_uneven_split
+from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.mqa_logits_util import (
+    atom_token_offset,
+    atom_tokens_after,
+    is_uneven_split,
+)
 
 # CuTe DSL CUDA 13 validates rounding modes as string literals. The string
 # form is also accepted by older wrappers, so keep it version-independent.

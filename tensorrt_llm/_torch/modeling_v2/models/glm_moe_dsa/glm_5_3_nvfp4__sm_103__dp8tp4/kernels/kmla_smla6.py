@@ -3,7 +3,8 @@
 # Vendored unchanged (below this header) from vLLM `vllm/models/deepseek_v32/nvidia/ops/glm53_kmla/kmla_smla6.py`,
 # patch glm53/v3.17.7-rc3 (NVIDIA/InferenceMAX PR #1944 commit c5e1d00a, configs/glm53-vllm-patch/glm53-vllm.patch).
 # Served by sparse_mla_h16 while its `_KMLA_DECODE` switch is on (the default).
-"""kmla v6 (kmla3): v3 with ROLLED tile loops (+ optional b8 numerics). GLM-5.3 decode sparse MLA (DSA top-2048, FP8 KV rows of 576 B, FP8 query, BF16 out), Blackwell
+"""kmla v6 (kmla3): v3 with ROLLED tile loops (+ optional b8 numerics). GLM-5.3 decode sparse MLA (DSA top-2048, FP8 KV
+rows of 576 B, FP8 query, BF16 out), Blackwell
 sm_100a / sm_103a, CuTe DSL + inline PTX (JIT).
 
 Changes vs v2 (kmla2, roadmap items 1 + 2 of reports/kmla.md, plus the MMA order):
@@ -104,7 +105,9 @@ class Layout:
         self.off_flag = self.off_alpha + 64 * 4
         self.off_fac = self.off_flag + 16  # [S][64] f32
         self.off_stats = _align(self.off_fac + max(splits, 1) * 64 * 4, 16)  # [S][64] x (m, l)
-        self.off_seed = _align(self.off_stats + max(splits, 1) * 64 * 8, 16)  # [64] f32 seed m from split 0
+        self.off_seed = _align(
+            self.off_stats + max(splits, 1) * 64 * 8, 16
+        )  # [64] f32 seed m from split 0
         self.off_mb = _align(self.off_seed + 64 * 4, 64)
         self.off_tslot = self.off_mb + NUM_MB * 8
         self.smem_bytes = _align(self.off_tslot + 16, 128) + 1024
@@ -133,7 +136,9 @@ class Layout:
 
 
 def ptx(code, ro=None, wo=None, rw=None):
-    return cute.arch.inline_ptx(code, read_only_args=ro or [], write_only_types=wo or [], read_write_args=rw or [])
+    return cute.arch.inline_ptx(
+        code, read_only_args=ro or [], write_only_types=wo or [], read_write_args=rw or []
+    )
 
 
 def mbar_init(addr, count):
@@ -149,7 +154,9 @@ def mbar_arrive_tx(addr, nbytes):
 
 
 def mbar_wait(addr, phase):
-    cute.arch.mbarrier_wait(cute.make_ptr(Int64, addr, cute.AddressSpace.smem, assumed_align=8), Int32(phase))
+    cute.arch.mbarrier_wait(
+        cute.make_ptr(Int64, addr, cute.AddressSpace.smem, assumed_align=8), Int32(phase)
+    )
 
 
 def fence_mbar_init():
@@ -174,8 +181,12 @@ def named_bar(bar_id, nthreads):
 
 def bar_red_or(bar_id, nthreads, pred):
     """Barrier over nthreads with an OR reduction of pred (Int32 0/1) -> Int32 0/1 (same for every thread)."""
-    return ptx("{ .reg .pred p, q; setp.ne.b32 p, {$r2}, 0; bar.red.or.pred q, {$r0}, {$r1}, p; "
-               "selp.b32 {$w0}, 1, 0, q; }", [Int32(bar_id), Int32(nthreads), Int32(pred)], [Int32])
+    return ptx(
+        "{ .reg .pred p, q; setp.ne.b32 p, {$r2}, 0; bar.red.or.pred q, {$r0}, {$r1}, p; "
+        "selp.b32 {$w0}, 1, 0, q; }",
+        [Int32(bar_id), Int32(nthreads), Int32(pred)],
+        [Int32],
+    )
 
 
 def cluster_arrive():
@@ -219,8 +230,10 @@ def mapa(addr, rank):
 
 
 def mbar_arrive_remote_if(raddr, pred):
-    ptx("{ .reg .pred p; setp.ne.b32 p, {$r1}, 0; @p mbarrier.arrive.release.cluster.shared::cluster.b64 _, [{$r0}]; }",
-        [raddr, Int32(pred)])
+    ptx(
+        "{ .reg .pred p; setp.ne.b32 p, {$r1}, 0; @p mbarrier.arrive.release.cluster.shared::cluster.b64 _, [{$r0}]; }",
+        [raddr, Int32(pred)],
+    )
 
 
 _WAIT_LABEL = [0]
@@ -230,13 +243,18 @@ def mbar_wait_cluster(addr, phase):
     """try_wait.parity with acquire.cluster (pairs with remote release.cluster arrivals)."""
     _WAIT_LABEL[0] += 1
     lab = "KMLA_SEED_WAIT_%d" % _WAIT_LABEL[0]
-    ptx("{ .reg .pred p; %s: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [{$r0}], {$r1}; "
-        "@!p bra %s; }" % (lab, lab), [addr, Int32(phase)])
+    ptx(
+        "{ .reg .pred p; %s: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [{$r0}], {$r1}; "
+        "@!p bra %s; }" % (lab, lab),
+        [addr, Int32(phase)],
+    )
 
 
 def st_cluster_f32_if(raddr, v, pred):
-    ptx("{ .reg .pred p; setp.ne.b32 p, {$r2}, 0; @p st.shared::cluster.f32 [{$r0}], {$r1}; }",
-        [raddr, Float32(v), Int32(pred)])
+    ptx(
+        "{ .reg .pred p; setp.ne.b32 p, {$r2}, 0; @p st.shared::cluster.f32 [{$r0}], {$r1}; }",
+        [raddr, Float32(v), Int32(pred)],
+    )
 
 
 def st_cluster_f32(raddr, v):
@@ -257,9 +275,12 @@ def rcp(x):
 
 def p_of(s, c, nm, vf):
     """vf ? exp2(s * c + nm) : 0 (one FFMA, one MUFU, one SEL)."""
-    return ptx("{ .reg .f32 t; .reg .pred v; fma.rn.ftz.f32 t, {$r0}, {$r1}, {$r2}; ex2.approx.ftz.f32 t, t; "
-               "setp.ne.b32 v, {$r3}, 0; selp.f32 {$w0}, t, 0f00000000, v; }",
-               [Float32(s), Float32(c), Float32(nm), Int32(vf)], [Float32])
+    return ptx(
+        "{ .reg .f32 t; .reg .pred v; fma.rn.ftz.f32 t, {$r0}, {$r1}, {$r2}; ex2.approx.ftz.f32 t, t; "
+        "setp.ne.b32 v, {$r3}, 0; selp.f32 {$w0}, t, 0f00000000, v; }",
+        [Float32(s), Float32(c), Float32(nm), Int32(vf)],
+        [Float32],
+    )
 
 
 def cvt_e4m3x4(a, b, c, d):
@@ -278,20 +299,31 @@ def cvt_bf16x2(a, b):
 
 
 def shfl_bfly(v, off):
-    return ptx("shfl.sync.bfly.b32 {$w0}, {$r0}, %d, 0x1f, 0xffffffff;" % off, [Float32(v)], [Float32])
+    return ptx(
+        "shfl.sync.bfly.b32 {$w0}, {$r0}, %d, 0x1f, 0xffffffff;" % off, [Float32(v)], [Float32]
+    )
 
 
 def ballot(pred):
-    return ptx("{ .reg .pred p; setp.ne.b32 p, {$r0}, 0; vote.sync.ballot.b32 {$w0}, p, 0xffffffff; }", [Int32(pred)],
-               [Int32])
+    return ptx(
+        "{ .reg .pred p; setp.ne.b32 p, {$r0}, 0; vote.sync.ballot.b32 {$w0}, p, 0xffffffff; }",
+        [Int32(pred)],
+        [Int32],
+    )
 
 
 def st_shared_f32_if(addr, v, pred):
-    ptx("{ .reg .pred p; setp.ne.b32 p, {$r2}, 0; @p st.shared.f32 [{$r0}], {$r1}; }", [addr, Float32(v), Int32(pred)])
+    ptx(
+        "{ .reg .pred p; setp.ne.b32 p, {$r2}, 0; @p st.shared.f32 [{$r0}], {$r1}; }",
+        [addr, Float32(v), Int32(pred)],
+    )
 
 
 def st_shared_u32_if(addr, v, pred):
-    ptx("{ .reg .pred p; setp.ne.b32 p, {$r2}, 0; @p st.shared.b32 [{$r0}], {$r1}; }", [addr, Int32(v), Int32(pred)])
+    ptx(
+        "{ .reg .pred p; setp.ne.b32 p, {$r2}, 0; @p st.shared.b32 [{$r0}], {$r1}; }",
+        [addr, Int32(v), Int32(pred)],
+    )
 
 
 # tcgen05 -----------------------------------------------------------------------------------------------------------
@@ -315,12 +347,17 @@ def umma_f8(d_tmem, a_desc, b_desc, idesc, acc):
 
 
 def umma_commit(mbar_addr):
-    ptx("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [{$r0}];", [mbar_addr])
+    ptx(
+        "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [{$r0}];",
+        [mbar_addr],
+    )
 
 
 def tmem_ld(taddr, n):
     regs = ", ".join("{$w%d}" % i for i in range(n))
-    out = ptx("tcgen05.ld.sync.aligned.32x32b.x%d.b32 {%s}, [{$r0}];" % (n, regs), [taddr], [Float32] * n)
+    out = ptx(
+        "tcgen05.ld.sync.aligned.32x32b.x%d.b32 {%s}, [{$r0}];" % (n, regs), [taddr], [Float32] * n
+    )
     return list(out) if n > 1 else [out]
 
 
@@ -331,7 +368,10 @@ def tmem_ld_wait():
 def tmem_st(taddr, vals):
     n = len(vals)
     regs = ", ".join("{$r%d}" % (i + 1) for i in range(n))
-    ptx("tcgen05.st.sync.aligned.32x32b.x%d.b32 [{$r0}], {%s};" % (n, regs), [taddr] + [Float32(v) for v in vals])
+    ptx(
+        "tcgen05.st.sync.aligned.32x32b.x%d.b32 [{$r0}], {%s};" % (n, regs),
+        [taddr] + [Float32(v) for v in vals],
+    )
 
 
 def tmem_st_wait():
@@ -348,7 +388,7 @@ def smem_desc(addr, lbo, sbo, swz):
 
 def idesc_f8(m, n, a_mn, b_mn):
     """kind::f8f6f4 instruction descriptor: F32 accumulate, E4M3 x E4M3."""
-    d = (1 << 4)  # c_format F32
+    d = 1 << 4  # c_format F32
     d |= (a_mn & 1) << 15
     d |= (b_mn & 1) << 16
     d |= ((n >> 3) & 0x3F) << 17
@@ -368,8 +408,10 @@ def tma_load_2d(dst, tmap_addr, c0, c1, mbar):
 
 
 def bulk_g2s(dst, src, nbytes, mbar):
-    ptx("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [{$r0}], [{$r1}], {$r2}, [{$r3}];",
-        [dst, src, Int32(nbytes), mbar])
+    ptx(
+        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [{$r0}], [{$r1}], {$r2}, [{$r3}];",
+        [dst, src, Int32(nbytes), mbar],
+    )
 
 
 def prefetch_tmap(tmap_addr):
@@ -397,13 +439,17 @@ def st_global_f32(gaddr, v):
 
 
 def st_global_bf16x2_split(ga, gb, packed):
-    ptx("{ .reg .b16 a, b; mov.b32 {a, b}, {$r2}; st.global.b16 [{$r0}], a; st.global.b16 [{$r1}], b; }",
-        [ga, gb, packed])
+    ptx(
+        "{ .reg .b16 a, b; mov.b32 {a, b}, {$r2}; st.global.b16 [{$r0}], a; st.global.b16 [{$r1}], b; }",
+        [ga, gb, packed],
+    )
 
 
 def st_global_v4f32(gaddr, a, b, c, d):
-    ptx("st.global.v4.f32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};", [gaddr, Float32(a), Float32(b), Float32(c),
-                                                                    Float32(d)])
+    ptx(
+        "st.global.v4.f32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};",
+        [gaddr, Float32(a), Float32(b), Float32(c), Float32(d)],
+    )
 
 
 def prefetch_line_l2(gaddr):
@@ -411,13 +457,17 @@ def prefetch_line_l2(gaddr):
 
 
 def bulk_s2dsmem(dst_cluster, src_cta, nbytes, mbar_cluster):
-    ptx("cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes [{$r0}], [{$r1}], {$r2}, [{$r3}];",
-        [dst_cluster, src_cta, Int32(nbytes), mbar_cluster])
+    ptx(
+        "cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes [{$r0}], [{$r1}], {$r2}, [{$r3}];",
+        [dst_cluster, src_cta, Int32(nbytes), mbar_cluster],
+    )
 
 
 def tma_store_2d(tmap_addr, c0, c1, src):
-    ptx("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [{$r0}, {{$r1}, {$r2}}], [{$r3}];",
-        [tmap_addr, Int32(c0), Int32(c1), src])
+    ptx(
+        "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [{$r0}, {{$r1}, {$r2}}], [{$r3}];",
+        [tmap_addr, Int32(c0), Int32(c1), src],
+    )
     ptx("cp.async.bulk.commit_group;")
 
 
@@ -426,22 +476,29 @@ def tma_store_wait():
 
 
 def st_shared_bf16x2_split(addr_lo, addr_hi, packed):
-    ptx("{ .reg .b16 a, b; mov.b32 {a, b}, {$r2}; st.shared.b16 [{$r0}], a; st.shared.b16 [{$r1}], b; }",
-        [addr_lo, addr_hi, packed])
+    ptx(
+        "{ .reg .b16 a, b; mov.b32 {a, b}, {$r2}; st.shared.b16 [{$r0}], a; st.shared.b16 [{$r1}], b; }",
+        [addr_lo, addr_hi, packed],
+    )
 
 
 def stamp(gaddr, pred):
     """Debug: clock64 to a global int64 slot when pred != 0."""
     t = cute.arch.clock64()
-    ptx("{ .reg .pred p; setp.ne.b32 p, {$r1}, 0; @p st.global.b64 [{$r0}], {$r2}; }", [gaddr, Int32(pred), t])
+    ptx(
+        "{ .reg .pred p; setp.ne.b32 p, {$r1}, 0; @p st.global.b64 [{$r0}], {$r2}; }",
+        [gaddr, Int32(pred), t],
+    )
 
 
 def stamp_gt(gaddr, pred):
     """Debug: (globaltimer ns, clock64) pair to two int64 slots."""
     t = cute.arch.globaltimer()
     c = cute.arch.clock64()
-    ptx("{ .reg .pred p; setp.ne.b32 p, {$r1}, 0; @p st.global.v2.u64 [{$r0}], {{$r2}, {$r3}}; }",
-        [gaddr, Int32(pred), t, c])
+    ptx(
+        "{ .reg .pred p; setp.ne.b32 p, {$r1}, 0; @p st.global.v2.u64 [{$r0}], {{$r2}, {$r3}}; }",
+        [gaddr, Int32(pred), t, c],
+    )
 
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -476,8 +533,10 @@ def store_reduced(red_base, qd, lane, v, n):
     else:
         pred = (lane % (32 // n)) == 0
         addr = red_base + (qd * 64 + lane // (32 // n)) * 4
-        ptx("{ .reg .pred p; setp.ne.b32 p, {$r2}, 0; @p st.shared.f32 [{$r0}], {$r1}; }",
-            [addr, Float32(v[0]), Int32(pred)])
+        ptx(
+            "{ .reg .pred p; setp.ne.b32 p, {$r2}, 0; @p st.shared.f32 [{$r0}], {$r1}; }",
+            [addr, Float32(v[0]), Int32(pred)],
+        )
 
 
 def load_f32_list(addr0, n):
@@ -497,7 +556,9 @@ def tree_max(vals):
     return v[0]
 
 
-def combine_store(o, s_fac_own, s_fac_peers, recv_dim_addr, slot_bytes, dpc, h0, hpt, ostage_dim, stage_row):
+def combine_store(
+    o, s_fac_own, s_fac_peers, recv_dim_addr, slot_bytes, dpc, h0, hpt, ostage_dim, stage_row
+):
     """out[h] = o[h] * f_own[h] + sum_peers recv[slot][h][dim] * f_slot[h] -> BF16 staging, chunks of 4 heads."""
     for c4 in range(hpt // 4):
         f4 = ld_shared_v4f32(s_fac_own + c4 * 16)
@@ -510,12 +571,15 @@ def combine_store(o, s_fac_own, s_fac_peers, recv_dim_addr, slot_bytes, dpc, h0,
         for i2 in range(2):
             pk = cvt_bf16x2(acc[2 * i2], acc[2 * i2 + 1])
             hh = h0 + 4 * c4 + 2 * i2
-            st_shared_bf16x2_split(ostage_dim + hh * stage_row, ostage_dim + (hh + 1) * stage_row, pk)
+            st_shared_bf16x2_split(
+                ostage_dim + hh * stage_row, ostage_dim + (hh + 1) * stage_row, pk
+            )
 
 
 class KmlaDecode:
     def __init__(self, heads, splits, topk=2048, stamps=False, use_pdl=True, flags=None):
         import os
+
         assert topk == 2048
         self.L = Layout(heads, splits)
         self.K = topk
@@ -528,28 +592,60 @@ class KmlaDecode:
             self.L.REG_LOW, self.L.REG_HIGH = lo, hi
 
     @cute.jit
-    def __call__(self, kv: cute.Tensor, q: cute.Tensor, idx: cute.Tensor, out: cute.Tensor, ws: cute.Tensor,
-                 scale_log2: Float32, out_scale: Float32, stamps: cute.Tensor, stream: cuda.CUstream):
+    def __call__(
+        self,
+        kv: cute.Tensor,
+        q: cute.Tensor,
+        idx: cute.Tensor,
+        out: cute.Tensor,
+        ws: cute.Tensor,
+        scale_log2: Float32,
+        out_scale: Float32,
+        stamps: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
         L = self.L
         nrows = kv.shape[0]
         qrows = q.shape[0]
         R = idx.shape[0]
         kv_nope = cute.make_tensor(kv.iterator, cute.make_layout((D_NOPE, nrows), stride=(1, D_QK)))
         q_nope = cute.make_tensor(q.iterator, cute.make_layout((D_NOPE, qrows), stride=(1, D_QK)))
-        q_rope = cute.make_tensor(q.iterator + D_NOPE, cute.make_layout((D_ROPE, qrows), stride=(1, D_QK)))
+        q_rope = cute.make_tensor(
+            q.iterator + D_NOPE, cute.make_layout((D_ROPE, qrows), stride=(1, D_QK))
+        )
         o2d = cute.make_tensor(out.iterator, cute.make_layout((512, qrows), stride=(1, 512)))
-        t_q = create_tensor_map_tiled_from_view(q_nope, box_dims=(128, L.N), swizzle=TensorMapSwizzle.s128b)
-        t_qr = create_tensor_map_tiled_from_view(q_rope, box_dims=(64, L.N), swizzle=TensorMapSwizzle.s64b)
-        t_o = create_tensor_map_tiled_from_view(o2d, box_dims=(min(L.DPC, 256), L.N), swizzle=TensorMapSwizzle.none)
+        t_q = create_tensor_map_tiled_from_view(
+            q_nope, box_dims=(128, L.N), swizzle=TensorMapSwizzle.s128b
+        )
+        t_qr = create_tensor_map_tiled_from_view(
+            q_rope, box_dims=(64, L.N), swizzle=TensorMapSwizzle.s64b
+        )
+        t_o = create_tensor_map_tiled_from_view(
+            o2d, box_dims=(min(L.DPC, 256), L.N), swizzle=TensorMapSwizzle.none
+        )
         self.kernel(kv_nope, t_q, t_qr, t_o, out, idx, ws, scale_log2, out_scale, stamps).launch(
-            grid=[L.S, R, 1], block=[L.THREADS, 1, 1], cluster=[1 if "nocluster" in self.V else L.S, 1, 1],
-            smem=L.smem_bytes, stream=stream, use_pdl=self.use_pdl and "nopdl" not in self.V)
+            grid=[L.S, R, 1],
+            block=[L.THREADS, 1, 1],
+            cluster=[1 if "nocluster" in self.V else L.S, 1, 1],
+            smem=L.smem_bytes,
+            stream=stream,
+            use_pdl=self.use_pdl and "nopdl" not in self.V,
+        )
 
     @cute.kernel
-    def kernel(self, kv: cute.Tensor, t_q: cutlass.GridConstant[TensorMap], t_qr: cutlass.GridConstant[TensorMap],
-               t_o: cutlass.GridConstant[TensorMap], t_o_out: cute.Tensor, idx: cute.Tensor, ws: cute.Tensor,
-               scale_log2: Float32,
-               out_scale: Float32, stamps: cute.Tensor):
+    def kernel(
+        self,
+        kv: cute.Tensor,
+        t_q: cutlass.GridConstant[TensorMap],
+        t_qr: cutlass.GridConstant[TensorMap],
+        t_o: cutlass.GridConstant[TensorMap],
+        t_o_out: cute.Tensor,
+        idx: cute.Tensor,
+        ws: cute.Tensor,
+        scale_log2: Float32,
+        out_scale: Float32,
+        stamps: cute.Tensor,
+    ):
         L = self.L
         N = L.N
         S = L.S
@@ -620,7 +716,10 @@ class KmlaDecode:
             # running max state per head: m = M_INIT (finite: the first valid P overflows to inf -> exceed path)
             if warp < 2:
                 st_shared_f32(s_m + (warp * 32 + lane) * 4, Float32(M_INIT))
-                st_shared_f32(s_nm + (warp * 32 + lane) * 4, Float32((8.0 if "b8" in self.V else 0.0) - M_INIT))
+                st_shared_f32(
+                    s_nm + (warp * 32 + lane) * 4,
+                    Float32((8.0 if "b8" in self.V else 0.0) - M_INIT),
+                )
         if cutlass.const_expr(L.S > 1):
             cluster_arrive()  # phase 0
         tc_fence_before()
@@ -646,8 +745,12 @@ class KmlaDecode:
                         # interleaved splits: tile t of this CTA = global tile t * S + split (every CTA starts with
                         # one of the S highest-ranked tiles of the score-ordered top-k list: fewer lazy-max events)
                         for t in cutlass.range_constexpr(T):
-                            bulk_g2s(s_idx + t * (TILE * 4), row_idx + Int64((t * S + split) * TILE) * 4, TILE * 4,
-                                     s_mb + MB_IDX * 8)
+                            bulk_g2s(
+                                s_idx + t * (TILE * 4),
+                                row_idx + Int64((t * S + split) * TILE) * 4,
+                                TILE * 4,
+                                s_mb + MB_IDX * 8,
+                            )
                     else:
                         bulk_g2s(s_idx, row_idx + Int64(kbase) * 4, L.idx_bytes, s_mb + MB_IDX * 8)
                     mbar_arrive_tx(s_mb + MB_Q * 8, N * D_QK)
@@ -688,7 +791,9 @@ class KmlaDecode:
                             cp_async16(gb + ED[r], src, cutlass.select_(ok, Int32(16), Int32(0)))
                         okr = ir >= 0
                         srcr = kvr + Int64(cutlass.select_(okr, ir, Int32(0))) * Int64(D_QK)
-                        cp_async16(stage + g * 512 + DR, srcr, cutlass.select_(okr, Int32(16), Int32(0)))
+                        cp_async16(
+                            stage + g * 512 + DR, srcr, cutlass.select_(okr, Int32(16), Int32(0))
+                        )
                 cp_async_arrive_noinc(s_mb + (MB_KV_FULL + st) * 8)
                 if cutlass.const_expr(SREC):
                     stamp(st_base + Int64((2 + 2 * j) * 8), st_on * Int32((lane == 0) & (pw == 0)))
@@ -701,7 +806,9 @@ class KmlaDecode:
                                 for gi in cutlass.range_constexpr(L.GPW):
                                     g = pw + Int32(gi * L.NPROD)
                                     if g < L.NG:
-                                        ip = ld_shared_u32(s_idx + (jn * TILE + g * 8 + (lane & 7)) * 4)
+                                        ip = ld_shared_u32(
+                                            s_idx + (jn * TILE + g * 8 + (lane & 7)) * 4
+                                        )
                                         if ip >= 0:
                                             pa = kv_base + Int64(ip) * Int64(D_QK)
                                             prefetch_line_l2(pa + pf_off)
@@ -738,10 +845,21 @@ class KmlaDecode:
                         d_s = tbase + Int32(L.tm_s + st * N)
                         for sl in cutlass.range_constexpr(4):
                             for k in cutlass.range_constexpr(4):
-                                umma_f8(d_s, dk + Int64((sl * SLAB + k * 32) >> 4),
-                                        dq + Int64((sl * L.q_slab + k * 32) >> 4), id_qk, 1 if (sl + k) > 0 else 0)
+                                umma_f8(
+                                    d_s,
+                                    dk + Int64((sl * SLAB + k * 32) >> 4),
+                                    dq + Int64((sl * L.q_slab + k * 32) >> 4),
+                                    id_qk,
+                                    1 if (sl + k) > 0 else 0,
+                                )
                         for k in cutlass.range_constexpr(2):
-                            umma_f8(d_s, dkr + Int64((k * 32) >> 4), dqr + Int64((k * 32) >> 4), id_qk, 1)
+                            umma_f8(
+                                d_s,
+                                dkr + Int64((k * 32) >> 4),
+                                dqr + Int64((k * 32) >> 4),
+                                id_qk,
+                                1,
+                            )
                         umma_commit(s_mb + (MB_S_FULL + st) * 8)
                 for u in cutlass.range_constexpr(2):
                     jp = 2 * i + u
@@ -761,8 +879,13 @@ class KmlaDecode:
                             for k in cutlass.range_constexpr(4):
                                 pstep = (k * 512) if N == 16 else (k * 32 * N)
                                 acc = Int32(1) if (u + k) > 0 else Int32(i > 0)
-                                umma_f8(d_o, dv + Int64((blk * SLAB + k * 4096) >> 4), dp + Int64(pstep >> 4),
-                                        id_pv, acc)
+                                umma_f8(
+                                    d_o,
+                                    dv + Int64((blk * SLAB + k * 4096) >> 4),
+                                    dp + Int64(pstep >> 4),
+                                    id_pv,
+                                    acc,
+                                )
                         umma_commit(s_mb + (MB_KV_EMPTY + stp) * 8)
                         umma_commit(s_mb + (MB_P_EMPTY + stp) * 8)
                         if cutlass.const_expr(u == 1):
@@ -786,40 +909,56 @@ class KmlaDecode:
             lane_off = Int32(qd * 32) << 16
             mbar_wait(s_mb + MB_IDX * 8, 0)
             lsum = [Float32(0.0)] * HPT
-            CHEAP = "cheap" in self.V  # moved-head mask: P * alpha, O rescale of moved 8-head chunks only
-            SEED = "seed" in self.V and L.S > 1  # peers start from split 0's tile-0 max - SEED_D (needs ilv + cheap)
+            CHEAP = (
+                "cheap" in self.V
+            )  # moved-head mask: P * alpha, O rescale of moved 8-head chunks only
+            SEED = (
+                "seed" in self.V and L.S > 1
+            )  # peers start from split 0's tile-0 max - SEED_D (needs ilv + cheap)
             assert not SEED or (CHEAP and "ilv" in self.V)
             s_seed = sbase + L.off_seed
             s_flg = sbase + L.off_flag + cg * 8  # [moved-head mask, huge-jump mask] of this group
             BIAS = 8.0 if cutlass.const_expr("b8" in self.V) else 0.0
-            TAU_X = (LOG2_448 - BIAS) if cutlass.const_expr("b8" in self.V) else TAU  # m update threshold (log2)
-            P_THR = 448.0 if cutlass.const_expr("b8" in self.V) else 2.0 ** TAU  # event when P exceeds it
+            TAU_X = (
+                (LOG2_448 - BIAS) if cutlass.const_expr("b8" in self.V) else TAU
+            )  # m update threshold (log2)
+            P_THR = (
+                448.0 if cutlass.const_expr("b8" in self.V) else 2.0**TAU
+            )  # event when P exceeds it
             for j in cutlass.range(0, T, 1, unroll=1):
                 st = j & 1
                 mbar_wait(s_mb + (MB_S_FULL + st) * 8, (j >> 1) & 1)
                 if cutlass.const_expr(SREC):
-                    stamp(st_base + Int64((128 + 6 * j) * 8), st_on * Int32(gt == 0) * Int32(cg == 0))
+                    stamp(
+                        st_base + Int64((128 + 6 * j) * 8), st_on * Int32(gt == 0) * Int32(cg == 0)
+                    )
                 tc_fence_after()
                 s_raw = tmem_ld(tbase + lane_off + Int32(L.tm_s) + st * N + h0, HPT)
                 tmem_ld_wait()
                 tc_fence_before()
                 mbar_arrive(s_mb + (MB_S_EMPTY + st) * 8)
                 if cutlass.const_expr(SREC):
-                    stamp(st_base + Int64((129 + 6 * j) * 8), st_on * Int32(gt == 0) * Int32(cg == 0))
+                    stamp(
+                        st_base + Int64((129 + 6 * j) * 8), st_on * Int32(gt == 0) * Int32(cg == 0)
+                    )
                 vf = Int32(ld_shared_u32(s_idx + (j * TILE + key) * 4) >= 0)
                 nm = load_f32_list(s_nm + h0 * 4, HPT)
                 p = [p_of(s_raw[i], scale_log2, nm[i], vf) for i in range(HPT)]
                 pm = tree_max(p)
                 exc = bar_red_or(bar_g, 128, Int32(pm > Float32(P_THR)) | Int32(j == 0))
                 if cutlass.const_expr(SREC):
-                    stamp(st_base + Int64((130 + 6 * j) * 8), st_on * Int32(gt == 0) * Int32(cg == 0))
+                    stamp(
+                        st_base + Int64((130 + 6 * j) * 8), st_on * Int32(gt == 0) * Int32(cg == 0)
+                    )
                 if cutlass.const_expr("noslow" in self.V):
                     exc = Int32(0) | Int32(j == 0)
                 if cutlass.const_expr("allslow" in self.V):
                     exc = Int32(1)
                 if exc != 0:
                     # max update: true tile max per head (masked), m' = tmax where it exceeds m + TAU_X
-                    xm = [cutlass.select_(vf != 0, x * scale_log2, Float32(-math.inf)) for x in s_raw]
+                    xm = [
+                        cutlass.select_(vf != 0, x * scale_log2, Float32(-math.inf)) for x in s_raw
+                    ]
                     v = warp_transpose_reduce(xm, lane, fmax)
                     store_reduced(red, qd, lane, v, HPT)
                     named_bar(bar_g, 128)
@@ -831,15 +970,26 @@ class KmlaDecode:
                             act = Int32(lane < HPT)
                             hl = cutlass.select_(lane < HPT, lane, Int32(0))
                             h = h0 + hl
-                            tmax = fmax(fmax(ld_shared_f32(red + hl * 4), ld_shared_f32(red + (64 + hl) * 4)),
-                                        fmax(ld_shared_f32(red + (128 + hl) * 4), ld_shared_f32(red + (192 + hl) * 4)))
+                            tmax = fmax(
+                                fmax(
+                                    ld_shared_f32(red + hl * 4), ld_shared_f32(red + (64 + hl) * 4)
+                                ),
+                                fmax(
+                                    ld_shared_f32(red + (128 + hl) * 4),
+                                    ld_shared_f32(red + (192 + hl) * 4),
+                                ),
+                            )
                             mo = ld_shared_f32(s_m + h * 4)
                             if cutlass.const_expr(SEED):
                                 if j == 0:
                                     if split == 0:
                                         # publish (tile-0 max - D) of the global top tile to every peer split
                                         for c2 in cutlass.range_constexpr(1, S):
-                                            st_cluster_f32_if(mapa(s_seed + h * 4, c2), tmax - Float32(SEED_D), act)
+                                            st_cluster_f32_if(
+                                                mapa(s_seed + h * 4, c2),
+                                                tmax - Float32(SEED_D),
+                                                act,
+                                            )
                                             mbar_arrive_remote_if(mapa(s_mb + MB_SEED * 8, c2), act)
                                     else:
                                         if lane < HPT:
@@ -851,7 +1001,11 @@ class KmlaDecode:
                             mn = cutlass.select_(upd != 0, tmax, mo)
                             st_shared_f32_if(s_m + h * 4, mn, act)
                             st_shared_f32_if(s_nm + h * 4, Float32(BIAS) - mn, act)
-                            st_shared_f32_if(s_alpha + h * 4, cutlass.select_(upd != 0, ex2(mo - mn), Float32(1.0)), act)
+                            st_shared_f32_if(
+                                s_alpha + h * 4,
+                                cutlass.select_(upd != 0, ex2(mo - mn), Float32(1.0)),
+                                act,
+                            )
                             mkm = ballot(upd)
                             bgm = ballot(big)
                             st_shared_u32_if(s_flg, mkm, Int32(lane == 0))
@@ -859,14 +1013,23 @@ class KmlaDecode:
                     else:
                         if gt < HPT:
                             h = h0 + gt
-                            tmax = fmax(fmax(ld_shared_f32(red + gt * 4), ld_shared_f32(red + (64 + gt) * 4)),
-                                        fmax(ld_shared_f32(red + (128 + gt) * 4), ld_shared_f32(red + (192 + gt) * 4)))
+                            tmax = fmax(
+                                fmax(
+                                    ld_shared_f32(red + gt * 4), ld_shared_f32(red + (64 + gt) * 4)
+                                ),
+                                fmax(
+                                    ld_shared_f32(red + (128 + gt) * 4),
+                                    ld_shared_f32(red + (192 + gt) * 4),
+                                ),
+                            )
                             mo = ld_shared_f32(s_m + h * 4)
                             upd = tmax > mo + Float32(TAU_X)
                             mn = cutlass.select_(upd, tmax, mo)
                             st_shared_f32(s_m + h * 4, mn)
                             st_shared_f32(s_nm + h * 4, Float32(BIAS) - mn)
-                            st_shared_f32(s_alpha + h * 4, cutlass.select_(upd, ex2(mo - mn), Float32(1.0)))
+                            st_shared_f32(
+                                s_alpha + h * 4, cutlass.select_(upd, ex2(mo - mn), Float32(1.0))
+                            )
                     named_bar(bar_g, 128)
                     mask = Int32(-1)
                     if cutlass.const_expr(CHEAP):
@@ -920,24 +1083,50 @@ class KmlaDecode:
                                 if (mask >> Int32(8 * sc)) & Int32(0xFF) != 0:
                                     o = []
                                     for blk in cutlass.range_constexpr(4):
-                                        o += tmem_ld(tbase + lane_off + Int32(L.tm_o + blk * N) + h0 + 8 * sc, 8)
+                                        o += tmem_ld(
+                                            tbase
+                                            + lane_off
+                                            + Int32(L.tm_o + blk * N)
+                                            + h0
+                                            + 8 * sc,
+                                            8,
+                                        )
                                     tmem_ld_wait()
                                     a8 = load_f32_list(s_alpha + (h0 + 8 * sc) * 4, 8)
                                     for blk in cutlass.range_constexpr(4):
-                                        tmem_st(tbase + lane_off + Int32(L.tm_o + blk * N) + h0 + 8 * sc,
-                                                [o[8 * blk + i] * a8[i] for i in range(8)])
+                                        tmem_st(
+                                            tbase
+                                            + lane_off
+                                            + Int32(L.tm_o + blk * N)
+                                            + h0
+                                            + 8 * sc,
+                                            [o[8 * blk + i] * a8[i] for i in range(8)],
+                                        )
                             tmem_st_wait()
                 if cutlass.const_expr(SREC):
-                    stamp(st_base + Int64((131 + 6 * j) * 8), st_on * Int32(gt == 0) * Int32(cg == 0))
+                    stamp(
+                        st_base + Int64((131 + 6 * j) * 8), st_on * Int32(gt == 0) * Int32(cg == 0)
+                    )
                 lsum = [lsum[i] + p[i] for i in range(HPT)]
-                words = [cvt_e4m3x4(p[4 * c], p[4 * c + 1], p[4 * c + 2], p[4 * c + 3]) for c in range(HPT // 4)]
+                words = [
+                    cvt_e4m3x4(p[4 * c], p[4 * c + 1], p[4 * c + 2], p[4 * c + 3])
+                    for c in range(HPT // 4)
+                ]
                 if cutlass.const_expr(SREC):
-                    stamp(st_base + Int64((132 + 6 * j) * 8), st_on * Int32(gt == 0) * Int32(cg == 0))
+                    stamp(
+                        st_base + Int64((132 + 6 * j) * 8), st_on * Int32(gt == 0) * Int32(cg == 0)
+                    )
                 if j >= 2:
                     mbar_wait(s_mb + (MB_P_EMPTY + st) * 8, ((j >> 1) - 1) & 1)
                 pb = s_p + st * L.p_bytes
                 if cutlass.const_expr(N == 16):
-                    st_shared_v4u32(pb + (key // 8) * 128 + (key % 8) * 16, words[0], words[1], words[2], words[3])
+                    st_shared_v4u32(
+                        pb + (key // 8) * 128 + (key % 8) * 16,
+                        words[0],
+                        words[1],
+                        words[2],
+                        words[3],
+                    )
                 else:
                     rr = key % 8
                     for c4 in cutlass.range_constexpr(HPT // 16):
@@ -946,13 +1135,20 @@ class KmlaDecode:
                             chunk = Int32(cc) ^ ((rr >> 1) & 3)
                         else:
                             chunk = Int32(cc) ^ ((rr >> 2) & 1)
-                        st_shared_v4u32(pb + (key // 8) * (8 * N) + rr * N + chunk * 16,
-                                        words[4 * c4], words[4 * c4 + 1], words[4 * c4 + 2], words[4 * c4 + 3])
+                        st_shared_v4u32(
+                            pb + (key // 8) * (8 * N) + rr * N + chunk * 16,
+                            words[4 * c4],
+                            words[4 * c4 + 1],
+                            words[4 * c4 + 2],
+                            words[4 * c4 + 3],
+                        )
                 fence_async_smem()
                 tc_fence_before()
                 mbar_arrive(s_mb + (MB_P_FULL + st) * 8)
                 if cutlass.const_expr(SREC):
-                    stamp(st_base + Int64((133 + 6 * j) * 8), st_on * Int32(gt == 0) * Int32(cg == 0))
+                    stamp(
+                        st_base + Int64((133 + 6 * j) * 8), st_on * Int32(gt == 0) * Int32(cg == 0)
+                    )
             # ---- epilogue: row sums, stats via DSMEM, peer partials via an L2 workspace, final output ----
             v = warp_transpose_reduce(lsum, lane, lambda a, b: a + b)
             store_reduced(red, qd, lane, v, HPT)
@@ -966,7 +1162,8 @@ class KmlaDecode:
             if gt < HPT:
                 h = h0 + gt
                 lh = (ld_shared_f32(red + gt * 4) + ld_shared_f32(red + (64 + gt) * 4)) + (
-                    ld_shared_f32(red + (128 + gt) * 4) + ld_shared_f32(red + (192 + gt) * 4))
+                    ld_shared_f32(red + (128 + gt) * 4) + ld_shared_f32(red + (192 + gt) * 4)
+                )
                 mh = ld_shared_f32(s_m + h * 4)
                 if cutlass.const_expr(S > 1):
                     for c2 in cutlass.range_constexpr(S):
@@ -989,10 +1186,22 @@ class KmlaDecode:
                         o = tmem_ld(tbase + lane_off + Int32(L.tm_o + blk * N) + h0, HPT)
                         tmem_ld_wait()
                         slot = cutlass.select_(split < owner, split, split - 1)
-                        wa = ws_base + (Int64(((row * S + owner) * (S - 1) + slot) * N + h0) * Int64(DPC)
-                                        + Int64(dim - owner * DPC) * 4) * 4
+                        wa = (
+                            ws_base
+                            + (
+                                Int64(((row * S + owner) * (S - 1) + slot) * N + h0) * Int64(DPC)
+                                + Int64(dim - owner * DPC) * 4
+                            )
+                            * 4
+                        )
                         for c in cutlass.range_constexpr(HPT // 4):
-                            st_global_v4f32(wa + c * (DPC * 16), o[4 * c], o[4 * c + 1], o[4 * c + 2], o[4 * c + 3])
+                            st_global_v4f32(
+                                wa + c * (DPC * 16),
+                                o[4 * c],
+                                o[4 * c + 1],
+                                o[4 * c + 2],
+                                o[4 * c + 3],
+                            )
                 if cutlass.const_expr(SREC):
                     stamp(st_base + 228 * 8, st_on * Int32(gt == 0) * Int32(cg == 0))
                 cluster_arrive()
@@ -1018,7 +1227,7 @@ class KmlaDecode:
             if cutlass.const_expr(SREC):
                 stamp(st_base + 226 * 8, st_on * Int32(gt == 0) * Int32(cg == 0))
             out_base = t_o_out.iterator.toint()
-            fo = load_f32_list(s_fac + (split * 64 + h0) * 4, HPT)
+            fo = load_f32_list(s_fac + (split * 64 + h0) * 4, HPT)  # codespell:ignore fo
             for blk in cutlass.range_constexpr(4):
                 dim = Int32(blk * 128) + key
                 owner = dim // DPC
@@ -1026,13 +1235,19 @@ class KmlaDecode:
                     dl = dim - split * DPC
                     pv = []
                     for sl in cutlass.range_constexpr(S - 1):
-                        wa = ws_base + (Int64(((row * S + split) * (S - 1) + sl) * N + h0) * Int64(DPC)
-                                        + Int64(dl) * 4) * 4
+                        wa = (
+                            ws_base
+                            + (
+                                Int64(((row * S + split) * (S - 1) + sl) * N + h0) * Int64(DPC)
+                                + Int64(dl) * 4
+                            )
+                            * 4
+                        )
                         for c in cutlass.range_constexpr(HPT // 4):
                             pv += list(ld_global_cg_v4f32(wa + c * (DPC * 16)))
                     o = tmem_ld(tbase + lane_off + Int32(L.tm_o + blk * N) + h0, HPT)
                     tmem_ld_wait()
-                    acc = [o[i] * fo[i] for i in range(HPT)]
+                    acc = [o[i] * fo[i] for i in range(HPT)]  # codespell:ignore fo
                     for sl in cutlass.range_constexpr(S - 1):
                         c2 = Int32(sl) + Int32(Int32(sl) >= split)
                         fp = load_f32_list(s_fac + (c2 * 64 + h0) * 4, HPT)

@@ -35,8 +35,14 @@ from cutlass.cute import experimental as cute_ext
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from . import glm53_uk_qpack as _ukq
-from .glm53_splitk_gemm import SplitKTactic, _arch, _detect_leading_dim, _from_dlpack_dynamic, _smem_capacity_bytes
-from .glm53_splitk_gemm import validate_tactic
+from .glm53_splitk_gemm import (
+    SplitKTactic,
+    _arch,
+    _detect_leading_dim,
+    _from_dlpack_dynamic,
+    _smem_capacity_bytes,
+    validate_tactic,
+)
 
 HEADS = 16
 NOPE = 192  # qk_nope_head_dim
@@ -148,12 +154,31 @@ def ukq_trt(q: torch.Tensor, w_uk: torch.Tensor, quant_q: torch.Tensor, cos_sin:
     ``rows_per_seq`` verify rows per sequence. On the current stream, PDL launch."""
     rows = int(quant_q.shape[0])
     assert 1 <= rows <= MAX_ROWS and rows % rows_per_seq == 0, (rows, rows_per_seq)
-    assert q.dtype == torch.bfloat16 and q.shape[1] == HEADS * QK and q.stride(1) == 1 and q.shape[0] >= rows
+    assert (
+        q.dtype == torch.bfloat16
+        and q.shape[1] == HEADS * QK
+        and q.stride(1) == 1
+        and q.shape[0] >= rows
+    )
     assert q.data_ptr() % 16 == 0 and (q.stride(0) * 2) % 16 == 0
-    assert w_uk.dtype == torch.bfloat16 and w_uk.is_contiguous() and tuple(w_uk.shape) == (HEADS, LORA, NOPE)
-    assert quant_q.element_size() == 1 and quant_q.is_contiguous() and tuple(quant_q.shape[1:]) == (HEADS, Q_STRIDE)
-    assert cos_sin.dtype == torch.float32 and cos_sin.is_contiguous() and cos_sin.numel() % TABLE == 0
-    assert kv_lens.dtype == torch.int32 and kv_lens.dim() == 1 and kv_lens.numel() >= rows // rows_per_seq
+    assert (
+        w_uk.dtype == torch.bfloat16
+        and w_uk.is_contiguous()
+        and tuple(w_uk.shape) == (HEADS, LORA, NOPE)
+    )
+    assert (
+        quant_q.element_size() == 1
+        and quant_q.is_contiguous()
+        and tuple(quant_q.shape[1:]) == (HEADS, Q_STRIDE)
+    )
+    assert (
+        cos_sin.dtype == torch.float32 and cos_sin.is_contiguous() and cos_sin.numel() % TABLE == 0
+    )
+    assert (
+        kv_lens.dtype == torch.int32
+        and kv_lens.dim() == 1
+        and kv_lens.numel() >= rows // rows_per_seq
+    )
     dev = quant_q.device
     qv = q[:rows].view(rows, HEADS, QK)
     q_nope_t = qv[..., :NOPE].transpose(0, 1)  # [H, M, P]
@@ -180,7 +205,13 @@ def ukq_trt(q: torch.Tensor, w_uk: torch.Tensor, quant_q: torch.Tensor, cos_sin:
             index_rope_interleave=False, arch=_arch(dev.index),
         )  # fmt: skip
         with torch.cuda.device(dev):
-            fn = cute_ext.compile(_ukq._uk_call, gemm, *args, Float32(0.0), _cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream))
+            fn = cute_ext.compile(
+                _ukq._uk_call,
+                gemm,
+                *args,
+                Float32(0.0),
+                _cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream),
+            )
         _COMPILED[key] = fn
     with torch.cuda.device(dev):
         fn(*args, Float32(0.0), _cuda.CUstream(torch.cuda.current_stream(dev).cuda_stream))

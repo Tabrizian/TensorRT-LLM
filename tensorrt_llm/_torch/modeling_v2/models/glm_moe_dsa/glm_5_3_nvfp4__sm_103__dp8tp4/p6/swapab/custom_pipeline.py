@@ -80,7 +80,8 @@ def pipeline_init_wait(cta_layout_vmnk: Optional[cute.Layout] = None):
 class PipelineTmaUmma(PipelineAsync):
     """PipelineTmaUmma is used for TMA producers and UMMA consumers.
 
-    This class is typically used in scenarios such as Blackwell mainloops, where TMA (Tensor Memory Access) producers interact with UMMA (Universal Matrix Multiply Accumulate) consumers.
+    This class is typically used in scenarios such as Blackwell mainloops, where TMA (Tensor Memory Access) producers
+    interact with UMMA (Universal Matrix Multiply Accumulate) consumers.
 
     Attributes:
         is_leader_cta (bool): Indicates if the current CTA is the leader.
@@ -91,17 +92,13 @@ class PipelineTmaUmma(PipelineAsync):
     cta_group: cute.nvgpu.tcgen05.CtaGroup
 
     @staticmethod
-    def _compute_mcast_arrival_mask(
-        cta_layout_vmnk: cute.Layout, mcast_mode_mn: tuple[int, int]
-    ):
+    def _compute_mcast_arrival_mask(cta_layout_vmnk: cute.Layout, mcast_mode_mn: tuple[int, int]):
         """Computes a mask for signaling arrivals to multicasting threadblocks.
 
         Returns:
             The computed mask for multicasting threadblocks.
         """
-        cta_rank_in_cluster = cute.arch.make_warp_uniform(
-            cute.arch.block_idx_in_cluster()
-        )
+        cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         cta_in_cluster_coord_vmnk = cta_layout_vmnk.get_flat_coord(cta_rank_in_cluster)
 
         tma_mcast_mask_a = cute.nvgpu.cpasync.create_tma_multicast_mask(
@@ -125,10 +122,7 @@ class PipelineTmaUmma(PipelineAsync):
         assert not (mcast_mode_mn[0] == 0 and mcast_mode_mn[1] == 0)
         if mcast_mode_mn[0] == 1 and mcast_mode_mn[1] == 1:
             return (
-                tma_mcast_mask_a
-                | tma_mcast_mask_b
-                | tma_mcast_mask_a_peer
-                | tma_mcast_mask_b_peer
+                tma_mcast_mask_a | tma_mcast_mask_b | tma_mcast_mask_a_peer | tma_mcast_mask_b_peer
             )
         elif mcast_mode_mn[1] == 1:
             return tma_mcast_mask_b | tma_mcast_mask_b_peer
@@ -177,7 +171,8 @@ class PipelineTmaUmma(PipelineAsync):
             consumer_group (CooperativeGroup): `CooperativeGroup` for the consumer agent.
             tx_count (int): Number of bytes expected to be written to the transaction barrier for one stage.
             cta_layout_vmnk (cute.Layout | None): Layout of the cluster shape.
-            mcast_mode_mn (tuple[int, int]): Tuple of two integers, specifying whether mcast is enabled for the m and n modes. At least one of the two integers must be 1.
+            mcast_mode_mn (tuple[int, int]): Tuple of two integers, specifying whether mcast is enabled for the m and n
+                modes. At least one of the two integers must be 1.
 
         Returns:
             PipelineTmaUmma: An instance of PipelineTmaUmma with all necessary attributes computed.
@@ -248,14 +243,13 @@ class PipelineTmaUmma(PipelineAsync):
         """
         self.sync_object_empty.arrive(state.index, self.consumer_mask, self.cta_group)
 
-    def producer_acquire(
-        self, state: PipelineState, try_acquire_token: Optional[Boolean] = None
-    ):
+    def producer_acquire(self, state: PipelineState, try_acquire_token: Optional[Boolean] = None):
         """
         Conditionally waits on buffer empty and sets the transaction barrier for leader threadblocks.
 
         Google style:
-        This method is used by the TMA producer to conditionally wait for the buffer to be empty and, for leader threadblocks, to set the transaction barrier.
+        This method is used by the TMA producer to conditionally wait for the buffer to be empty and, for leader
+        threadblocks, to set the transaction barrier.
 
         Args:
             state (PipelineState): The current pipeline state.
@@ -294,19 +288,13 @@ class PipelineUmmaAsync(PipelineAsync):
 
     @staticmethod
     def _compute_tmem_sync_mask(cta_layout_vmnk: cute.Layout):
-        cta_rank_in_cluster = cute.arch.make_warp_uniform(
-            cute.arch.block_idx_in_cluster()
-        )
+        cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         cta_in_cluster_coord_vmnk = cta_layout_vmnk.get_flat_coord(cta_rank_in_cluster)
-        return cute.make_layout_image_mask(
-            cta_layout_vmnk, cta_in_cluster_coord_vmnk, mode=0
-        )
+        return cute.make_layout_image_mask(cta_layout_vmnk, cta_in_cluster_coord_vmnk, mode=0)
 
     @staticmethod
     def _compute_peer_cta_rank():
-        cta_rank_in_cluster = cute.arch.make_warp_uniform(
-            cute.arch.block_idx_in_cluster()
-        )
+        cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         return cta_rank_in_cluster // 2 * 2
 
     @staticmethod
@@ -389,9 +377,7 @@ class PipelineUmmaAsync(PipelineAsync):
         self.sync_object_full.arrive(state.index, self.producer_mask, self.cta_group)
 
     def producer_tail(self, state: PipelineState):
-        cta_rank_in_cluster = cute.arch.make_warp_uniform(
-            cute.arch.block_idx_in_cluster()
-        )
+        cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         is_leader_cta = cta_rank_in_cluster % 2 == 0
 
         def then_body():
@@ -425,9 +411,7 @@ class PipelineCpAsyncUmma(PipelineAsync):
         """
         Computes the leading CTA rank.
         """
-        cta_rank_in_cluster = cute.arch.make_warp_uniform(
-            cute.arch.block_idx_in_cluster()
-        )
+        cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         return cta_rank_in_cluster // cta_v_size * cta_v_size
 
     @staticmethod
@@ -449,9 +433,7 @@ class PipelineCpAsyncUmma(PipelineAsync):
         """
         Computes a mask for signaling arrivals to multicasting threadblocks.
         """
-        cta_rank_in_cluster = cute.arch.make_warp_uniform(
-            cute.arch.block_idx_in_cluster()
-        )
+        cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         cta_in_cluster_coord_vmnk = cta_layout_vmnk.get_flat_coord(cta_rank_in_cluster)
         mask_self = cute.nvgpu.cpasync.create_tma_multicast_mask(
             cta_layout_vmnk, cta_in_cluster_coord_vmnk, mcast_mode=0
@@ -517,9 +499,7 @@ class PipelineCpAsyncUmma(PipelineAsync):
             agent=consumer,
         )
 
-        cta_v_size = (
-            cute.size(cta_layout_vmnk, mode=[0]) if cta_layout_vmnk is not None else 1
-        )
+        cta_v_size = cute.size(cta_layout_vmnk, mode=[0]) if cta_layout_vmnk is not None else 1
         cta_group = (
             cute.nvgpu.tcgen05.CtaGroup.ONE
             if cta_layout_vmnk is None or cute.size(cta_layout_vmnk, mode=[0]) == 1

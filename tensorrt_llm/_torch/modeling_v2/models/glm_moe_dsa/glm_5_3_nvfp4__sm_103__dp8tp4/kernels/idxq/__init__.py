@@ -33,7 +33,9 @@ def max_stages(n_mma: int, cluster_k: int) -> int:
     return best
 
 
-def _compiled(n_mma, cluster_k, stages, ue8m0, bf16_out, pos64, use_pdl, l2_prefetch, ceil_split, v2=False):
+def _compiled(
+    n_mma, cluster_k, stages, ue8m0, bf16_out, pos64, use_pdl, l2_prefetch, ceil_split, v2=False
+):
     key = (n_mma, cluster_k, stages, ue8m0, bf16_out, pos64, use_pdl, l2_prefetch, ceil_split, v2)
     fn = _COMPILED.get(key)
     if fn is not None:
@@ -92,18 +94,37 @@ def idx_q(
 
     rows = int(qr.shape[0])
     assert 1 <= rows <= MAX_ROWS
-    assert qr.dtype == torch.bfloat16 and qr.stride(1) == 1 and qr.shape[1] == K_IN and qr.data_ptr() % 16 == 0
+    assert (
+        qr.dtype == torch.bfloat16
+        and qr.stride(1) == 1
+        and qr.shape[1] == K_IN
+        and qr.data_ptr() % 16 == 0
+    )
     assert qr.stride(0) % 8 == 0
     assert w.dtype == torch.bfloat16 and w.is_contiguous() and tuple(w.shape) == (N_OUT, K_IN)
-    assert head_weights.dtype == torch.bfloat16 and head_weights.stride(1) == 1 and head_weights.shape == (rows, HEADS)
-    assert positions.dtype in (torch.int32, torch.int64) and positions.numel() >= rows and positions.is_contiguous()
-    assert cos_sin.dtype == torch.float32 and cos_sin.is_contiguous() and cos_sin.shape[-1] == ROPE_DIM
+    assert (
+        head_weights.dtype == torch.bfloat16
+        and head_weights.stride(1) == 1
+        and head_weights.shape == (rows, HEADS)
+    )
+    assert (
+        positions.dtype in (torch.int32, torch.int64)
+        and positions.numel() >= rows
+        and positions.is_contiguous()
+    )
+    assert (
+        cos_sin.dtype == torch.float32 and cos_sin.is_contiguous() and cos_sin.shape[-1] == ROPE_DIM
+    )
     dev = qr.device
     q_fp8 = torch.empty((rows, HEADS, HEAD_DIM), dtype=torch.float8_e4m3fn, device=dev)
     q_scale = torch.empty((rows, HEADS, 1), dtype=torch.float32, device=dev)
     w_out = torch.empty((rows, HEADS), dtype=torch.float32, device=dev)
     if q_bf16 is not None:
-        assert q_bf16.dtype == torch.bfloat16 and q_bf16.is_contiguous() and q_bf16.shape == (rows, N_OUT)
+        assert (
+            q_bf16.dtype == torch.bfloat16
+            and q_bf16.is_contiguous()
+            and q_bf16.shape == (rows, N_OUT)
+        )
     n_mma = n_mma_for(rows)
     if stages is None:
         stages = max_stages(n_mma, cluster_k)

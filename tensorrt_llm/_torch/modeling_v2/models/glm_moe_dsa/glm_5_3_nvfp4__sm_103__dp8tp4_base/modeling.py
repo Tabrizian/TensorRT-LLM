@@ -64,18 +64,21 @@ from tensorrt_llm._torch.utils import EventType, is_torch_compiling
 from tensorrt_llm.logger import logger
 
 from .indexer import enable_one_pass_indexer
+from .kernels import router_logits as sx_router
 from .kernels.megamoe.block_scaled_swap_ab_mega_moe_kernel import (
     enable_one_round_dispatch_fc2_weighted,
     enable_speculative_weight_prefetch,
 )
-from .kernels.megamoe.cute_dsl_megamoe_custom_op import register_shape_tuned_megamoe_tactic, reserve_megamoe_sms
-from .kernels.topk.top_k import adopt_target_topk
+from .kernels.megamoe.cute_dsl_megamoe_custom_op import (
+    register_shape_tuned_megamoe_tactic,
+    reserve_megamoe_sms,
+)
 from .kernels.megamoe.mega_moe_cute_dsl import (
     DeferredTopkReduce,
     TrtllmCutedslMegaMoeNvfp4Impl,
     glm53_megamoe_construction,
 )
-from .kernels import router_logits as sx_router
+from .kernels.topk.top_k import adopt_target_topk
 
 # DeepSeek-V4.1 Flash's SM103 small-rung tactic (tile, cluster, fallback cluster, schedule, work distribution,
 # epilogue, 2-CTA, preferred clusters, fallback clusters, epilogue flag batches).
@@ -535,7 +538,9 @@ class ModelingV2Glm53Nvfp4Sm103Dep16MegaMoe(GlmMoeDsaForCausalLM):
         with glm53_megamoe_construction():
             super().__init__(model_config)
         # The indexers' top-k runs on this target's copy (kernels/topk), every call of it, as the MoE does above.
-        logger.info(f"GLM-5.3 SM103 target: {adopt_target_topk(self)} indexer TopK modules on the target's copy")
+        logger.info(
+            f"GLM-5.3 SM103 target: {adopt_target_topk(self)} indexer TopK modules on the target's copy"
+        )
         megamoe = [m for m in self.modules() if isinstance(m, TrtllmCutedslMegaMoeNvfp4Impl)]
         fused = sum(int(module.enable_fused_sigmoid_route_quant()) for module in megamoe)
         skipped = sum(int(module.skip_padding_rows()) for module in megamoe)

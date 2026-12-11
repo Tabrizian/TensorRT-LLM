@@ -27,7 +27,8 @@ does the query side; the KV row stays in the RoPE kernel's KV half, which runs o
   chunks) streams into shared memory at entry; the job waits for head h only (``ld.acquire`` on its counter), loads
   ``q[:, h, :192]``, runs one 3-chunk MMA chain (no K split: cuBLAS's batched-GEMM order, bit for bit) and stores
   e4m3(bf16(.)) into ``quant_q[r, h, 128 t : 128 t + 128]`` (the RoPE kernel's unit-scale ``quantCopy``), and BF16 into
-  ``fused_q`` when asked. The head's four jobs also share its q_pe RoPE (rows r % 4 == t) (``rope_fp8x8``: the RoPE kernel's
+  ``fused_q`` when asked. The head's four jobs also share its q_pe RoPE (rows r % 4 == t) (``rope_fp8x8``: the RoPE
+  kernel's
   arithmetic bit for bit) into ``quant_q[r, h, 512:]``.
 
 Without ``fuse_qb`` (Q-P2a) there is no role A: q comes from the PDL predecessor (cuBLAS q_b), role B waits on
@@ -118,7 +119,11 @@ class QChainKernel:
         kc_max = (QB_K // KC + cluster_k - 1) // cluster_k
         a = ((stages if fuse_qb else 1) + UK_KC) * CHUNK_BYTES
         b = ((kc_max if fuse_qb else 1) + UK_KC) * n_mma * KC * 2
-        mbox = cluster_k * ((n_mma + cluster_k - 1) // cluster_k) * TILE_M * 4 if fuse_qb and cluster_k > 1 else 16
+        mbox = (
+            cluster_k * ((n_mma + cluster_k - 1) // cluster_k) * TILE_M * 4
+            if fuse_qb and cluster_k > 1
+            else 16
+        )
         return a + b + mbox + 5 * 1024
 
     def _setup(self):
@@ -132,11 +137,21 @@ class QChainKernel:
             (TILE_M, self.n_mma),
         )
         self.mma_tiler = (TILE_M, self.n_mma, KC)
-        self.cluster_layout_vmnk = cute.tiled_divide(cute.make_layout((1, 1, 1)), (self.tiled_mma.thr_id.shape,))
-        self.a_layout = sm100_utils.make_smem_layout_a(self.tiled_mma, self.mma_tiler, BFloat16, self.a_stages)
-        self.a2_layout = sm100_utils.make_smem_layout_a(self.tiled_mma, self.mma_tiler, BFloat16, UK_KC)
-        self.b_layout = sm100_utils.make_smem_layout_b(self.tiled_mma, self.mma_tiler, BFloat16, self.b_stages)
-        self.b2_layout = sm100_utils.make_smem_layout_b(self.tiled_mma, self.mma_tiler, BFloat16, UK_KC)
+        self.cluster_layout_vmnk = cute.tiled_divide(
+            cute.make_layout((1, 1, 1)), (self.tiled_mma.thr_id.shape,)
+        )
+        self.a_layout = sm100_utils.make_smem_layout_a(
+            self.tiled_mma, self.mma_tiler, BFloat16, self.a_stages
+        )
+        self.a2_layout = sm100_utils.make_smem_layout_a(
+            self.tiled_mma, self.mma_tiler, BFloat16, UK_KC
+        )
+        self.b_layout = sm100_utils.make_smem_layout_b(
+            self.tiled_mma, self.mma_tiler, BFloat16, self.b_stages
+        )
+        self.b2_layout = sm100_utils.make_smem_layout_b(
+            self.tiled_mma, self.mma_tiler, BFloat16, UK_KC
+        )
 
     @cute.jit
     def run(
@@ -157,7 +172,9 @@ class QChainKernel:
     ):
         self._setup()
         mWqb = cute.make_tensor(wqb_ptr, cute.make_ordered_layout((QB_N, QB_K), order=(1, 0)))
-        mWuk = cute.make_tensor(wuk_ptr, cute.make_ordered_layout((HEADS * UK_N, UK_K), order=(1, 0)))
+        mWuk = cute.make_tensor(
+            wuk_ptr, cute.make_ordered_layout((HEADS * UK_N, UK_K), order=(1, 0))
+        )
         a_op = sm100_utils.cluster_shape_to_tma_atom_A((1, 1), self.tiled_mma.thr_id)
         a_smem = cute.slice_(self.a_layout, (None, None, None, 0))
         a2_smem = cute.slice_(self.a2_layout, (None, None, None, 0))
@@ -178,10 +195,18 @@ class QChainKernel:
             mbox_bar: cute.struct.MemRange[cutlass.Int64, 1]
             tmem_holding: cutlass.Int32
             mbox: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, self.mbox_floats], 16]
-            sA: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(self.a_layout.outer)], 1024]
-            sA2: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(self.a2_layout.outer)], 1024]
-            sB: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(self.b_layout.outer)], 1024]
-            sB2: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(self.b2_layout.outer)], 1024]
+            sA: cute.struct.Align[
+                cute.struct.MemRange[BFloat16, cute.cosize(self.a_layout.outer)], 1024
+            ]
+            sA2: cute.struct.Align[
+                cute.struct.MemRange[BFloat16, cute.cosize(self.a2_layout.outer)], 1024
+            ]
+            sB: cute.struct.Align[
+                cute.struct.MemRange[BFloat16, cute.cosize(self.b_layout.outer)], 1024
+            ]
+            sB2: cute.struct.Align[
+                cute.struct.MemRange[BFloat16, cute.cosize(self.b2_layout.outer)], 1024
+            ]
 
         self.shared_storage = SharedStorage
         if cutlass.const_expr(self.fuse_qb):
@@ -223,7 +248,9 @@ class QChainKernel:
 
     # ------------------------------------------------------------------------------------------------------------
     @cute.jit
-    def _load_b(self, sb: Int32, x_addr: Int64, ldx: Int32, rows: Int32, kc0: Int32, nkc: Int32, tidx: Int32):
+    def _load_b(
+        self, sb: Int32, x_addr: Int64, ldx: Int32, rows: Int32, kc0: Int32, nkc: Int32, tidx: Int32
+    ):
         """Activation chunks ``[kc0, kc0 + nkc)`` of ``rows`` rows into the B stages at ``sb`` with ``cp.async.cg``
         (K-major, 128-byte swizzle; rows >= R zero-filled), all in flight, then waited for."""
         n_mma = self.n_mma
@@ -266,7 +293,9 @@ class QChainKernel:
             r = part + i * Int32(UK_TILES)
             seq = r // rps
             pos = qptx.ld_global_s32(kvl_addr + Int64(seq) * Int64(4)) - rps + (r - seq * rps)
-            csa = cs_addr + (Int64(pos) * Int64(ROPE_TABLE_FLOAT2) + Int64(vec * Int32(4))) * Int64(8)
+            csa = cs_addr + (Int64(pos) * Int64(ROPE_TABLE_FLOAT2) + Int64(vec * Int32(4))) * Int64(
+                8
+            )
             cs = _qp.ld_global_v4_f32(csa) + _qp.ld_global_v4_f32(csa + Int64(16))
             qa = q_addr + (
                 Int64(r) * Int64(QB_N) + Int64(head * Int32(256) + Int32(ROPE_OFF) + vec * Int32(8))
@@ -283,7 +312,13 @@ class QChainKernel:
             p = p + Int32(EPI_WARPS * 32)
 
     def _copy(self, atom, tg, ts, tile, kchunk, stage, bar):
-        cute.copy(atom, tg[(None, tile, kchunk)], ts[(None, stage)], tma_bar_ptr=bar, cache_policy=Int64(L2_EVICT_FIRST))
+        cute.copy(
+            atom,
+            tg[(None, tile, kchunk)],
+            ts[(None, stage)],
+            tma_bar_ptr=bar,
+            cache_policy=Int64(L2_EVICT_FIRST),
+        )
 
     # ------------------------------------------------------------------------------------------------------------
     @cute.kernel
@@ -377,7 +412,9 @@ class QChainKernel:
         sB2 = storage.sB2.get_tensor(b2_layout.outer, swizzle=b2_layout.inner)
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
         tAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, 2))
-        tmem_ptr = cute.arch.retrieve_tmem_ptr(Float32, alignment=16, ptr_to_buffer_holding_addr=storage.tmem_holding)
+        tmem_ptr = cute.arch.retrieve_tmem_ptr(
+            Float32, alignment=16, ptr_to_buffer_holding_addr=storage.tmem_holding
+        )
         tAcc = cute.make_tensor(tmem_ptr, tAcc_fake.layout)
 
         # ---------------- TMA warp: immutable weights only (no dependency wait) ------------------------------------
@@ -414,7 +451,10 @@ class QChainKernel:
                         while r < Int32(TILE_M):
                             ptx.prefetch_l2_bulk(
                                 w_addr
-                                + (Int64(gidx * Int32(TILE_M) + r) * Int64(QB_K) + Int64((kc0 + n_pre) * Int32(KC)))
+                                + (
+                                    Int64(gidx * Int32(TILE_M) + r) * Int64(QB_K)
+                                    + Int64((kc0 + n_pre) * Int32(KC))
+                                )
                                 * Int64(2),
                                 nbytes,
                             )
@@ -450,7 +490,13 @@ class QChainKernel:
                     ms = mi % Int32(S)
                     cute.arch.mbarrier_wait(full + ms, (mi // Int32(S)) & Int32(1))
                     for kp in cutlass.range_constexpr(num_kphases):
-                        cute.gemm(tiled_mma, acc, tCrA[(None, None, kp, ms)], tCrB[(None, None, kp, mi)], acc)
+                        cute.gemm(
+                            tiled_mma,
+                            acc,
+                            tCrA[(None, None, kp, ms)],
+                            tCrB[(None, None, kp, mi)],
+                            acc,
+                        )
                         tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
                     with cute.arch.elect_one():
                         tcgen05.commit(empty + ms)
@@ -464,7 +510,13 @@ class QChainKernel:
                 tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                 for j in cutlass.range_constexpr(UK_KC):
                     for kp in cutlass.range_constexpr(num_kphases):
-                        cute.gemm(tiled_mma, acc2, tCrA2[(None, None, kp, j)], tCrB2[(None, None, kp, j)], acc2)
+                        cute.gemm(
+                            tiled_mma,
+                            acc2,
+                            tCrA2[(None, None, kp, j)],
+                            tCrB2[(None, None, kp, j)],
+                            acc2,
+                        )
                         tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
                 with cute.arch.elect_one():
                     tcgen05.commit(accf + 1)
@@ -476,18 +528,23 @@ class QChainKernel:
                 # Activation reads and every global write follow the predecessor's completion.
                 cute.arch.griddepcontrol_wait()
             if cutlass.const_expr(self.fuse_qb):
-                self._load_b(Int32(storage.sB.data_ptr().toint()), qr_addr, ldqr, rows, kc0, nkc, tidx)
+                self._load_b(
+                    Int32(storage.sB.data_ptr().toint()), qr_addr, ldqr, rows, kc0, nkc, tidx
+                )
                 ptx.fence_proxy_async_shared()
                 cute.arch.mbarrier_arrive(bfull)
                 cute.arch.mbarrier_wait(accf, 0)
                 ptx.tcgen05_fence_after()
-                vals = ptx.tmem_ld_32x32b(Int32(tAcc[(None, None, None, 0)].iterator.toint()) + lane_off, n_mma)
+                vals = ptx.tmem_ld_32x32b(
+                    Int32(tAcc[(None, None, None, 0)].iterator.toint()) + lane_off, n_mma
+                )
                 n_out = gidx * Int32(TILE_M) + tidx
                 if cutlass.const_expr(not self.push):
                     for r in cutlass.range_constexpr(n_mma):
                         if Int32(r) < rows:
                             ptx.st_global_u16(
-                                q_addr + Int64(Int32(r) * Int32(QB_N) + n_out) * Int64(2), ptx.bf16_bits(vals[r])
+                                q_addr + Int64(Int32(r) * Int32(QB_N) + n_out) * Int64(2),
+                                ptx.bf16_bits(vals[r]),
                             )
                 else:
                     ptx.cluster_wait()
@@ -495,7 +552,9 @@ class QChainKernel:
                     # Row r goes to CTA r % C, slot [crank][r // C][lane].
                     for r in cutlass.range_constexpr(n_mma):
                         if Int32(r) < rows:
-                            slot = (crank * Int32(self.own_max) + Int32(r // C)) * Int32(TILE_M) + tidx
+                            slot = (crank * Int32(self.own_max) + Int32(r // C)) * Int32(
+                                TILE_M
+                            ) + tidx
                             ptx.st_async_cluster_f32(
                                 ptx.mapa_u32(mb + slot * Int32(4), Int32(r % C)),
                                 vals[r],
@@ -511,7 +570,9 @@ class QChainKernel:
                         for c in cutlass.range_constexpr(1, C):
                             slot = (Int32(c * self.own_max) + i) * Int32(TILE_M) + tidx
                             acc = ptx.add_rn_f32(acc, ptx.lds_f32(mb + slot * Int32(4)))
-                        ptx.st_global_u16(q_addr + Int64(r * Int32(QB_N) + n_out) * Int64(2), ptx.bf16_bits(acc))
+                        ptx.st_global_u16(
+                            q_addr + Int64(r * Int32(QB_N) + n_out) * Int64(2), ptx.bf16_bits(acc)
+                        )
                         i = i + Int32(1)
                         r = r + Int32(C)
                 ptx.tcgen05_fence_before()
@@ -519,7 +580,9 @@ class QChainKernel:
                 qptx.fence_acq_rel_gpu()
                 qptx.named_barrier_sync(EPI_BAR, EPI_WARPS * 32)
                 if tidx == 0:
-                    qptx.red_release_gpu_add(cnt_addr + Int64(gidx // Int32(2)) * Int64(4), Int32(1))
+                    qptx.red_release_gpu_add(
+                        cnt_addr + Int64(gidx // Int32(2)) * Int64(4), Int32(1)
+                    )
 
         if cutlass.const_expr(self.push):
             if warp >= EPI_WARPS:
@@ -546,13 +609,19 @@ class QChainKernel:
                     # This job no longer reads q: the fourth job of the head resets both of its counters.
                     qptx.named_barrier_sync(EPI_BAR, EPI_WARPS * 32)
                     if tidx == 0:
-                        old = qptx.atom_acq_rel_gpu_add(cnt_addr + Int64(HEADS + jh) * Int64(4), Int32(1))
+                        old = qptx.atom_acq_rel_gpu_add(
+                            cnt_addr + Int64(HEADS + jh) * Int64(4), Int32(1)
+                        )
                         if old == Int32(UK_TILES - 1):
                             qptx.st_relaxed_gpu_u32(cnt_addr + Int64(jh) * Int64(4), Int32(0))
-                            qptx.st_relaxed_gpu_u32(cnt_addr + Int64(HEADS + jh) * Int64(4), Int32(0))
+                            qptx.st_relaxed_gpu_u32(
+                                cnt_addr + Int64(HEADS + jh) * Int64(4), Int32(0)
+                            )
                 cute.arch.mbarrier_wait(accf + 1, 0)
                 ptx.tcgen05_fence_after()
-                vals2 = ptx.tmem_ld_32x32b(Int32(tAcc[(None, None, None, 1)].iterator.toint()) + lane_off, n_mma)
+                vals2 = ptx.tmem_ld_32x32b(
+                    Int32(tAcc[(None, None, None, 1)].iterator.toint()) + lane_off, n_mma
+                )
                 col = jh * Int32(Q_STRIDE) + jt * Int32(TILE_M) + tidx
                 for r in cutlass.range_constexpr(n_mma):
                     if Int32(r) < rows:

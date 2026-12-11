@@ -1,4 +1,5 @@
-# GLM-5.3 SM103 decode copy of tensorrt_llm/_torch/kernels/blackwell/top_k/gvr_topk_decode_self_sampling_host.py: that shared file keeps its own version; the changes this
+# GLM-5.3 SM103 decode copy of tensorrt_llm/_torch/kernels/blackwell/top_k/gvr_topk_decode_self_sampling_host.py: that
+# shared file keeps its own version; the changes this
 # target's decode needs live in this copy (imports re-pointed at the other copies of this package).
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 #
@@ -63,7 +64,9 @@ def _device():
     global _dev_mod
     if _dev_mod is None:
         try:
-            from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk import gvr_topk_decode_self_sampling as _m  # in-tree
+            from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_3_nvfp4__sm_103__dp8tp4_base.kernels.topk import (  # noqa: E501
+                gvr_topk_decode_self_sampling as _m,  # in-tree
+            )
         except ImportError:  # standalone dir
             import gvr_topk_decode_self_sampling as _m
         _dev_mod = _m
