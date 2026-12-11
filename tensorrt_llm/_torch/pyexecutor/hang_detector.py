@@ -515,7 +515,13 @@ class HangDetector:
         on_detected: Optional[Callable[[], None]] = None,
         report_context: Optional[str] = None,
     ) -> None:
-        self.timeout = timeout if timeout is not None else 300
+        # Diagnostic override (hang bisection): TLLM_HANG_DETECTOR_TIMEOUT_S raises the default so a hung GPU can be
+        # inspected before the kill. Unset = 300 s; an explicit timeout argument still wins.
+        self.timeout = (
+            timeout
+            if timeout is not None
+            else int(os.environ.get("TLLM_HANG_DETECTOR_TIMEOUT_S", "300"))
+        )
         assert self.timeout > 0, "timeout must be greater than 0"
         self.on_detected = on_detected or (lambda: None)
         self.report_context = report_context

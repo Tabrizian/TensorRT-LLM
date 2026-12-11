@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Set, Tuple
 from tensorrt_llm.bindings.executor import RequestType
 from tensorrt_llm.logger import logger
 
+from ... import adp_groups
 from ..llm_request import LlmRequestState
 from ..request_utils import can_process_attention_dp_request, get_from_waiting_queue
 from .rank_state import RankIterStatsPayload, RankState
@@ -237,6 +238,17 @@ def build_active_requests_for_overlap(active_requests):
 def count_retiring_requests(active_requests) -> int:
     """Count the retiring requests in ``active_requests``."""
     return sum(1 for req in active_requests if is_retiring_request(req))
+
+
+def _group_of_rank_hint(rank: int) -> Optional[int]:
+    """The routing unit of an explicit ``attention_dp_rank``: the rank itself, or None (no hint) under ``adp_groups``.
+
+    Under attention-DP groups a frontend still sees one DP rank per TP rank, and its load view of them is not the
+    groups' (a disaggregated decode smoke sent 73 of 89 requests to ranks 0-3: its least-loaded pick ties to the
+    lowest ranks), so a rank hint cannot name a good group. The routers then balance the request over group states
+    like a relaxed one."""
+    t = adp_groups.requested_attn_tp()
+    return None if t > 1 else rank
 
 
 class ADPRouter(ABC):
@@ -590,6 +602,9 @@ class ADPRouter(ABC):
             target_dp_rank = (
                 scheduling_params.attention_dp_rank if scheduling_params is not None else None
             )
+            if target_dp_rank is not None:
+                # Attention-DP groups (adp_groups): a frontend's rank hint names a TP rank; route to its group.
+                target_dp_rank = _group_of_rank_hint(target_dp_rank)
             if (
                 target_dp_rank is not None
                 and all_ranks_num_active_requests[target_dp_rank] < max_num_active_requests
@@ -938,11 +953,16 @@ class KVCacheAwareADPRouter(ADPRouter):
         self.match_rate_threshold = match_rate_threshold
         self.fair_share_multiplier = fair_share_multiplier
         self._all_ranks_prefix_matches: List[Dict[int, int]] = []
-        # Cold-start warmup: ranks not yet targeted through this router.
+        # Attention-DP groups (adp_groups): route over groups; 1 = stock.
+        self._group_tp = adp_groups.group_attn_tp(getattr(self.dist, "mapping", None))
+        # Cold-start warmup: ranks (groups) not yet targeted through this router.
         # Empty set disables warmup; see ``route_requests``.
-        self._pending_warmup_ranks: Set[int] = (
-            set(range(self.dist.mapping.dp_size)) if cold_start_warmup else set()
+        n_units = (
+            adp_groups.dp_size(self.dist.mapping)
+            if self._group_tp > 1
+            else self.dist.mapping.dp_size
         )
+        self._pending_warmup_ranks: Set[int] = set(range(n_units)) if cold_start_warmup else set()
         # Requests still sending KV to GEN are invisible in active_requests;
         # when ``account_for_in_transfer`` is True, fold them back in via the
         # transfer manager (see create_rank_state). Disabled by default
@@ -1015,6 +1035,9 @@ class KVCacheAwareADPRouter(ADPRouter):
 
         all_data = self.dist.tp_allgather(local_matches)
 
+        if self._group_tp > 1:
+            # One table per group (its first rank's), indexed like the group route states.
+            all_data = adp_groups.collapse(list(all_data), self._group_tp)
         self._all_ranks_prefix_matches = []
         for rank_data in all_data:
             matches: Dict[int, int] = {}
@@ -1096,6 +1119,8 @@ class KVCacheAwareADPRouter(ADPRouter):
             scheduling_params = getattr(req_item.request, "py_scheduling_params", None)
             if scheduling_params is not None:
                 target_dp_rank = scheduling_params.attention_dp_rank
+                if target_dp_rank is not None:
+                    target_dp_rank = _group_of_rank_hint(target_dp_rank)
             if target_dp_rank is None and self._pending_warmup_ranks:
                 # Smallest-first: deterministic across DP ranks.
                 target_dp_rank = min(self._pending_warmup_ranks)
@@ -1551,6 +1576,8 @@ class ConversationAwareADPRouter(ADPRouter):
             target_dp_rank = (
                 scheduling_params.attention_dp_rank if scheduling_params is not None else None
             )
+            if target_dp_rank is not None:
+                target_dp_rank = _group_of_rank_hint(target_dp_rank)
             if (
                 target_dp_rank is not None
                 and all_ranks_num_active_requests[target_dp_rank] < max_num_active_requests

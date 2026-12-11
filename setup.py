@@ -211,6 +211,8 @@ package_data += [
     'grpc/openengine/_generated/*.pyi',
     'grpc/openengine/proto/manifest.json',
     'grpc/openengine/proto/openengine/v1/*.proto',
+    # P6's CUDA sources, JIT-built from the package directory at run time (p6/chain.py _CSRC).
+    '_torch/modeling_v2/models/glm_moe_dsa/glm_5_3_nvfp4__sm_103__dp8tp4/p6/csrc/*.cu',
 ]
 
 # MSA packages staged under 3rdparty/ by scripts/build_wheel.py from the msa_vllm

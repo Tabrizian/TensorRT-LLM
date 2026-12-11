@@ -57,6 +57,8 @@ from ..attention.attention import (maybe_allgather_for_helix_cp,
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from ..attention.mla import MLA
+from .. import adp_groups
+from ..adp_group_rows import GroupRowSlice
 from ..distributed import (AllReduce, AllReduceFusionOp, AllReduceParams,
                            MoEAllReduce, MoEAllReduceParams, allgather)
 from ..locality_domain.policy import LocalityDomainPolicy
@@ -314,13 +316,14 @@ class DeepseekV3WeightLoader:
                 ],
             )
 
-            if not self.model_config.mapping.enable_attention_dp:
-                kv_b_proj = split_matrix_tp(kv_b_proj, tp_size, tp_rank, 0)
+            if attn_tp_size > 1:
+                kv_b_proj = split_matrix_tp(kv_b_proj, attn_tp_size,
+                                            attn_tp_rank, 0)
             k_nope_weight, v_weight = kv_b_proj.split(
                 [local_qk_nope_head_dim, local_v_head_dim],
                 dim=1,
             )
-            weight_divisor = 1 if self.model_config.mapping.enable_attention_dp else tp_size
+            weight_divisor = attn_tp_size
             local_num_heads = num_heads // weight_divisor
 
             k_nope_weight_trans = k_nope_weight.transpose(2, 1).contiguous()
@@ -355,13 +358,14 @@ class DeepseekV3WeightLoader:
                     local_qk_nope_head_dim + local_v_head_dim,
                 ],
             )
-            if not self.model_config.mapping.enable_attention_dp:
-                kv_b_proj = split_matrix_tp(kv_b_proj, tp_size, tp_rank, 0)
+            if attn_tp_size > 1:
+                kv_b_proj = split_matrix_tp(kv_b_proj, attn_tp_size,
+                                            attn_tp_rank, 0)
             k_nope_weight, v_weight = kv_b_proj.split(
                 [local_qk_nope_head_dim, local_v_head_dim],
                 dim=1,
             )
-            weight_divisor = 1 if self.model_config.mapping.enable_attention_dp else tp_size
+            weight_divisor = attn_tp_size
             local_num_heads = num_heads // weight_divisor
 
             k_nope_weight_trans = k_nope_weight.transpose(2, 1).contiguous()
@@ -381,7 +385,7 @@ class DeepseekV3WeightLoader:
             local_qk_nope_head_dim = qk_nope_head_dim if not is_scale else qk_nope_head_dim // 128
             local_v_head_dim = v_head_dim if not is_scale else v_head_dim // 128
 
-            weight_divisor = 1 if self.model_config.mapping.enable_attention_dp else tp_size
+            weight_divisor = attn_tp_size
             local_num_heads = num_heads // weight_divisor
 
             k_b_proj, v_b_proj = kv_b_proj.split([
@@ -410,6 +414,10 @@ class DeepseekV3WeightLoader:
 
         tp_rank = self.model_config.mapping.tp_rank
         tp_size = self.model_config.mapping.tp_size
+        # Attention heads split over tp (no attention DP), not at all (attention DP), or over the attention group
+        # (attention-DP groups, adp_groups); the absorbed kv_b_proj split below follows the attention module.
+        attn_tp_size = adp_groups.attn_tp_size(self.model_config.mapping)
+        attn_tp_rank = adp_groups.attn_tp_rank(self.model_config.mapping)
         cp_rank = self.model_config.mapping.cp_rank
         cp_size = self.model_config.mapping.cp_size
 
@@ -1138,6 +1146,9 @@ class Deepseekv3MoE(nn.Module):
         )
 
         self.mapping = model_config.mapping
+        # Attention-DP groups (adp_groups): each rank of a group runs the MoE on its 1 / t slice of the group's rows
+        # and the group all-gathers the outputs. Stock attention DP / TP: disabled.
+        self._group_rows = GroupRowSlice(model_config.mapping)
 
         shared_quant_config = self._get_shared_experts_quant_config(
             model_config, layer_idx)
@@ -1319,6 +1330,24 @@ class Deepseekv3MoE(nn.Module):
         final_all_reduce_params: Optional[AllReduceParams] = None,
         do_finalize: Optional[bool] = True,
     ) -> torch.Tensor:
+        if self._group_rows.enabled:
+            assert do_finalize, "attention-DP groups finalize the MoE before the group all-gather"
+            return self._group_rows.run(
+                lambda rows, counts: self._forward_local(
+                    rows, None, counts, final_all_reduce_params, True),
+                hidden_states, all_rank_num_tokens)
+        return self._forward_local(hidden_states, hidden_states_fp4,
+                                   all_rank_num_tokens,
+                                   final_all_reduce_params, do_finalize)
+
+    def _forward_local(
+        self,
+        hidden_states: torch.Tensor,
+        hidden_states_fp4: Optional[Fp4QuantizedTensor] = None,
+        all_rank_num_tokens: Optional[list[int]] = None,
+        final_all_reduce_params: Optional[AllReduceParams] = None,
+        do_finalize: Optional[bool] = True,
+    ) -> torch.Tensor:
         if not do_finalize:
             assert not self.use_dp
 
@@ -1436,6 +1465,9 @@ class DeepseekV3DecoderLayer(DecoderLayer):
         # across CP ranks for the SAME batch element, so reduction is still needed
         # within the CP group.
         needs_tp_reduce = not self.enable_attention_dp and self.mapping.tp_size > 1
+        # Attention-DP groups (adp_groups): attention is TP over the group, so its output is reduced over the group.
+        self.attn_group_tp = adp_groups.group_attn_tp(mapping)
+        needs_tp_reduce = needs_tp_reduce or self.attn_group_tp > 1
         needs_cp_reduce = mapping_with_cp is not None and mapping_with_cp.has_cp_helix(
         )
         if config.model_type == "deepseek_v32":
@@ -1536,7 +1568,8 @@ class DeepseekV3DecoderLayer(DecoderLayer):
         # DP rank works on different batch elements. However, with CP > 1, attention is split
         # across CP ranks for the SAME batch element, so all-reduce is still needed.
         has_cp = mapping_with_cp is not None and mapping_with_cp.cp_size > 1
-        can_skip_for_attention_dp = self.enable_attention_dp and not has_cp
+        can_skip_for_attention_dp = (self.enable_attention_dp and not has_cp
+                                     and self.attn_group_tp == 1)
         self.disable_attn_allreduce = (self.fusion_config.PRE_MOE_FUSION
                                        or self.fusion_config.PRE_MLP_FUSION
                                        or self.mapping.tp_size == 1

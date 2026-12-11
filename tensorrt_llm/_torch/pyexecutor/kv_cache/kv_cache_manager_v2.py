@@ -44,6 +44,7 @@ import torch
 from strenum import StrEnum
 
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
+from tensorrt_llm._torch import adp_groups
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import _get_kv_cache_layer_specs
@@ -1381,7 +1382,8 @@ def _get_static_cache_size_layer_components(
         if not layer_indices:
             layer_indices = [0]
 
-        tp_size = 1 if mapping.enable_attention_dp else mapping.tp_size
+        # Attention DP: every head, or the attention group's share (adp_groups).
+        tp_size = adp_groups.attn_tp_size(mapping)
         cache_sizes_per_token = []
         for layer_idx in layer_indices:
             layer_spec = layer_specs[layer_idx % len(layer_specs)]
@@ -1392,7 +1394,8 @@ def _get_static_cache_size_layer_components(
         num_key_value_heads = getattr(config, "num_key_value_heads", config.num_attention_heads)
         if isinstance(num_key_value_heads, Iterable):
             num_key_value_heads = sum(num_key_value_heads) / len(num_key_value_heads)
-        tp_size = 1 if mapping.enable_attention_dp else mapping.tp_size
+        # Attention DP: every head, or the attention group's share (adp_groups).
+        tp_size = adp_groups.attn_tp_size(mapping)
         head_dim = getattr(config, "head_dim", None)
         if not isinstance(head_dim, int):
             head_dim = config.hidden_size // config.num_attention_heads
@@ -2791,9 +2794,9 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         assert self.max_copy_beam_width >= self.max_beam_width
 
-        tp_size = mapping.tp_size
-        if mapping.enable_attention_dp:
-            tp_size = 1
+        # Attention DP: every KV head, or the attention group's share under attention-DP groups (adp_groups). This
+        # must equal the attention module's per-rank KV heads.
+        tp_size = adp_groups.attn_tp_size(mapping)
 
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim

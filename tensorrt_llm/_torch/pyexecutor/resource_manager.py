@@ -27,6 +27,7 @@ import torch
 
 import tensorrt_llm
 import tensorrt_llm.bindings
+from tensorrt_llm._torch import adp_groups
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.memory.monitor import names as monitor_names
 from tensorrt_llm._torch.memory.monitor import startup as monitor_startup
@@ -523,9 +524,8 @@ class KVCacheManager(BaseResourceManager):
         # cross-cache manager can still prepare its own copy.
         self._preprepared_dummy_request_ids: set[int] = set()
 
-        tp_size = mapping.tp_size
-        if mapping.enable_attention_dp:
-            tp_size = 1
+        # Attention DP: every KV head, or the attention group's share (adp_groups).
+        tp_size = adp_groups.attn_tp_size(mapping)
 
         if isinstance(num_kv_heads, int):
             self.num_kv_heads_per_layer = [
@@ -1814,7 +1814,7 @@ class KVCacheManager(BaseResourceManager):
             head_dim = config.kv_lora_rank + config.qk_rope_head_dim
             kv_factor = 1
         else:
-            tp_size = 1 if mapping.enable_attention_dp else mapping.tp_size
+            tp_size = adp_groups.attn_tp_size(mapping)
             head_dim = getattr(config, "head_dim", None)
             if not isinstance(head_dim, int):
                 head_dim = config.hidden_size // config.num_attention_heads

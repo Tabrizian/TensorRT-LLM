@@ -26,6 +26,7 @@ import torch
 
 import tensorrt_llm.bindings
 from tensorrt_llm import logger
+from tensorrt_llm._torch import adp_groups
 from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.agent import use_pure_python_transfer_agent
@@ -475,7 +476,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             f"KvCacheTransceiverV2 setup: rank={rank} TransferWorker ready; "
             "broadcast context endpoint (collective)"
         )
-        self._dp_rank = mapping.tp_rank if mapping.enable_attention_dp else 0
+        # Attention-DP groups (adp_groups): the group is the DP rank, and its t ranks hold the same requests.
+        self._dp_rank = adp_groups.dp_rank(mapping) if mapping.enable_attention_dp else 0
+        self._attn_group_tp = adp_groups.group_attn_tp(mapping)
+        self._group_comm = None
+        if self._attn_group_tp > 1:
+            # Collective over the world: one communicator per attention group (the gen-side transfer consensus).
+            self._group_comm = mpi_comm().Split(color=self._dp_rank, key=mapping.tp_rank)
         self._context_info_endpoint = self._broadcast_context_endpoint()
         self._init_sync_policy()
         logger.info(f"KvCacheTransceiverV2 setup: rank={rank} exchange rank info (collective)")
@@ -576,7 +583,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         request. Helix CP ranks receive different paged bytes, so CP is scaled per request
         (see _request_kv_bytes).
         """
-        return 1 if mapping.enable_attention_dp else max(1, mapping.tp_size)
+        return (
+            adp_groups.group_attn_tp(mapping)
+            if mapping.enable_attention_dp
+            else max(1, mapping.tp_size)
+        )
 
     def _request_kv_bytes(self, req: LlmRequest, paged_bytes: int, state_bytes: int) -> int:
         """KV bytes the request's transfer moves into the TP and CP ranks of this PP stage.
@@ -640,6 +651,15 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             # admission over both TP and CP before entering receive_gen_init.
             self._gen_need_sync = m.pp_size * m.cp_size > 1
             self._gen_allgather: Callable = self._dp_group_allgather
+            if self._attn_group_tp > 1:
+                # Attention-DP groups: the t ranks of a group admit the same requests (adp_groups routes to groups)
+                # and must promote a request only once every one of them received its KV, as a TP group does.
+                if m.pp_size * m.cp_size > 1:
+                    raise NotImplementedError(
+                        "attention-DP groups support pp_size = cp_size = 1 only"
+                    )
+                self._gen_need_sync = True
+                self._gen_allgather = self._attn_group_allgather
         else:
             self._gen_need_sync = m.world_size > 1
             self._gen_allgather = self._dist.allgather
@@ -680,6 +700,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         )
         counts = self._dist.tp_cp_allgather_int64([local])
         return bool(counts.any())
+
+    def _attn_group_allgather(self, obj):
+        """Allgather over the ranks of this attention-DP group (adp_groups), in group-rank order."""
+        return list(self._group_comm.allgather(obj))
 
     def _dp_group_allgather(self, obj):
         """Allgather over the CP ranks, then the PP ranks, of this DP group.

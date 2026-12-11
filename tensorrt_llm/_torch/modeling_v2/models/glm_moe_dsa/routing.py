@@ -431,6 +431,14 @@ def route(
             and model_config.moe_load_balancer is None
             and _nvfp4_with_bf16_mtp_layer(pretrained_config, fp8_dense=True)[0]
         ):
+            # Attention-DP groups (adp_groups, TRTLLM_ADPTP_ATTN_TP=t): attention TP over each group of t ranks, the
+            # MoE on row slices of the group (DP8xTP4 at world 32).
+            from tensorrt_llm._torch import adp_groups
+
+            if adp_groups.group_attn_tp(mapping) > 1:
+                from .glm_5_3_nvfp4__sm_103__dp8tp4.modeling import ModelingV2Glm53Nvfp4Sm103Dp8Tp4
+
+                return ModelingV2Glm53Nvfp4Sm103Dp8Tp4
             # fmt: off
             # isort: off
             from .glm_5_3_nvfp4__sm_103__dep16_megamoe.modeling import ModelingV2Glm53Nvfp4Sm103Dep16MegaMoe

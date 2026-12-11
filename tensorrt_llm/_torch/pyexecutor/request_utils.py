@@ -91,6 +91,12 @@ def can_process_attention_dp_request(
         target_dp_rank = scheduling_params.attention_dp_rank
         if target_dp_rank is None:
             return True
+        # Attention-DP groups (adp_groups): a frontend's rank hint names a TP rank from a view that is not the groups'
+        # (see adp_router._group_of_rank_hint); the request is admitted as a relaxed one.
+        from .. import adp_groups
+
+        if adp_groups.requested_attn_tp() > 1:
+            return True
 
     if all_ranks_num_active_requests[target_dp_rank] < max_num_active_requests:
         all_ranks_num_active_requests[target_dp_rank] += 1

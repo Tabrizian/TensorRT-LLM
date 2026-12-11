@@ -508,6 +508,16 @@ class DisaggTransferCoordinator:
             gather = (
                 self._dist.tp_cp_allgather if self._dist.cp_size > 1 else self._dist.tp_allgather
             )
+        elif getattr(self._transceiver, "_group_comm", None) is not None:
+            # Attention-DP groups (adp_groups): the t ranks of a group run one generation batch and promote a receive
+            # only after a group consensus that receive_gen_init enters on admitting ranks only, so they must admit
+            # the same requests. Per-rank KV state (pool loads / pushes) can let one rank admit what a peer cannot,
+            # and a rank alone in the group consensus deadlocks the group (DP4xTP4 smoke, JHB 2373348).
+            group_gather = self._transceiver._attn_group_allgather
+
+            def gather(ids, small_payload=True):
+                return group_gather(ids)
+
         elif self._dist.cp_size > 1:
             gather = self._dist.cp_allgather
         else:
@@ -531,7 +541,11 @@ class DisaggTransferCoordinator:
         reason = (
             "tp_reconciliation"
             if not self._enable_attention_dp and self._dist.tp_size > 1
-            else "cp_reconciliation"
+            else (
+                "attention_group_reconciliation"
+                if getattr(self._transceiver, "_group_comm", None) is not None
+                else "cp_reconciliation"
+            )
         )
         self.revert_deferred_gen_init(admitted, aligned, reason=reason)
         return aligned

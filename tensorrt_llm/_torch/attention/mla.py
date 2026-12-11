@@ -30,6 +30,7 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.utils.fp4_utils import NVFP4_SF_VEC_SIZE
 
 from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE, IS_CUTLASS_DSL_RUBIN_AVAILABLE
+from .. import adp_groups
 from ..distributed import AllReduceParams
 from ..locality_domain.policy import LocalityDomainExecutionPlanner, LocalityDomainPolicy
 from ..locality_domain.runtime import LocalityDomainRuntime
@@ -575,9 +576,13 @@ class MLA(nn.Module):
         pp_size = self.mapping.pp_size
         cp_size = self.mapping.cp_size
         dp_size = 1
+        # Attention DP: tp 1 per rank, or, with attention-DP groups (adp_groups, TRTLLM_ADPTP_ATTN_TP=t), TP over the
+        # group's t ranks. MLA keeps one latent KV head, so every rank of a group holds the group's whole latent cache.
+        attn_group_tp = adp_groups.group_attn_tp(self.mapping)
+        sub_mapping_adp = self.mapping.enable_attention_dp and attn_group_tp == 1
         if self.mapping.enable_attention_dp:
-            dp_size = tp_size
-            tp_size = 1
+            dp_size = tp_size // attn_group_tp
+            tp_size = attn_group_tp
         if self.mapping.has_cp_ulysses():
             raise NotImplementedError("MLA doesn't support CP Ulysses yet")
         if self.mapping.cp_size > 1:
@@ -593,7 +598,7 @@ class MLA(nn.Module):
             cp_config=self.mapping.cp_config,
             rank=self.mapping.rank,
             gpus_per_node=self.mapping.gpus_per_node,
-            enable_attention_dp=self.mapping.enable_attention_dp,
+            enable_attention_dp=sub_mapping_adp,
         )
 
         assert self.num_heads % (tp_size * cp_size) == 0
@@ -737,7 +742,7 @@ class MLA(nn.Module):
             cp_size=1,
             rank=self.mapping.rank,
             gpus_per_node=self.mapping.gpus_per_node,
-            enable_attention_dp=self.mapping.enable_attention_dp,
+            enable_attention_dp=sub_mapping_adp,
         )
         self.mapping_o = mapping_o
 
