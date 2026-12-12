@@ -93,7 +93,7 @@ def _kind(m: dict) -> str:
         return "anon"
     if path.startswith("["):
         return "special"
-    if perms[3] == "s" or path.startswith(("/dev/", "/memfd:", "memfd:")) or "/dev/shm/" in path:
+    if perms[3] == "s" or path.startswith(("/dev/", "/memfd:", "memfd:")) or "/dev/shm/" in path:  # nosec B108
         return "shared"
     return "file_rw" if perms[1] == "w" or m.get("Anonymous", 0) else "file_ro"
 

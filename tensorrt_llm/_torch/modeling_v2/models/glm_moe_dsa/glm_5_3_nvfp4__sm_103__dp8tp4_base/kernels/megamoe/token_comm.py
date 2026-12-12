@@ -2489,9 +2489,9 @@ class TokenCommNonDeterministic(KernelComponent):
             else:
                 chunk_bytes = bytes_per_output_token
             if (
-                self.token_back_mode != "standalone_warps"
+                self.token_back_mode != "standalone_warps"  # nosec B105
                 and bytes_per_output_token % chunk_bytes != 0
-            ):  # nosec B105
+            ):
                 raise ValueError("Token-back data chunk bytes must divide one row.")
             chunk_elements = chunk_bytes * 8 // int(self.combine_format.act_dtype.width)
             shape = (
@@ -3035,8 +3035,8 @@ class TokenCommNonDeterministic(KernelComponent):
         token_in_size_barrier.arrive_and_wait()
         iket.range_pop()
         if cutlass.const_expr(
-            not self.cta_specialized and self.token_back_mode == "standalone_warps"
-        ):  # nosec B105
+            not self.cta_specialized and self.token_back_mode == "standalone_warps"  # nosec B105
+        ):
             sizes_ready_barrier = pipeline.NamedBarrier(
                 barrier_id=self.standalone_size_barrier_id,
                 num_threads=2 * self.transfer_thread_count,
@@ -3274,8 +3274,8 @@ class TokenCommNonDeterministic(KernelComponent):
             )
             iket.range_pop()
         if cutlass.const_expr(
-            self.token_back_enabled and self.token_back_mode != "standalone_warps"
-        ):  # nosec B105
+            self.token_back_enabled and self.token_back_mode != "standalone_warps"  # nosec B105
+        ):
             iket.range_push("token_in.transfer_barrier")
             transfer_lifetime_barrier = pipeline.NamedBarrier(
                 barrier_id=self.transfer_lifetime_barrier_id,
@@ -3407,8 +3407,8 @@ class TokenCommNonDeterministic(KernelComponent):
         cute.arch.sync_warp()
 
         if cutlass.const_expr(
-            not self.cta_specialized and self.token_back_mode == "standalone_warps"
-        ):  # nosec B105
+            not self.cta_specialized and self.token_back_mode == "standalone_warps"  # nosec B105
+        ):
             sizes_ready_barrier = pipeline.NamedBarrier(
                 barrier_id=self.standalone_size_barrier_id,
                 num_threads=2 * self.transfer_thread_count,
@@ -3625,8 +3625,8 @@ class TokenCommNonDeterministic(KernelComponent):
         cute.arch.sync_warp()
 
         if cutlass.const_expr(
-            not self.cta_specialized and self.token_back_mode == "standalone_warps"
-        ):  # nosec B105
+            not self.cta_specialized and self.token_back_mode == "standalone_warps"  # nosec B105
+        ):
             sizes_ready_barrier = pipeline.NamedBarrier(
                 barrier_id=self.standalone_size_barrier_id,
                 num_threads=2 * self.transfer_thread_count,
@@ -3642,8 +3642,8 @@ class TokenCommNonDeterministic(KernelComponent):
             activation_chunk_count = ceil_div(output_token_bytes, activation_chunk_bytes)
             data_window_unit = activation_chunk_bytes * 2
             reuse_data_pacing_enabled = (
-                self.token_back_mode == "reuse_dispatch_warps"
-                and data_window_unit > self.minimum_pacing_window_cycles  # nosec B105
+                self.token_back_mode == "reuse_dispatch_warps"  # nosec B105
+                and data_window_unit > self.minimum_pacing_window_cycles
             )
             # Preserve the empirical low:initial:high ratio of 1:2.5:5.
             data_average_window = Int32(data_window_unit)
@@ -3657,8 +3657,8 @@ class TokenCommNonDeterministic(KernelComponent):
             sf_chunk_count = ceil_div(output_sf_bytes, sf_chunk_bytes)
             sf_window_unit = ceil_div(sf_chunk_bytes * 2, 3)
             reuse_sf_pacing_enabled = (
-                self.token_back_mode == "reuse_dispatch_warps"
-                and sf_window_unit > self.minimum_pacing_window_cycles  # nosec B105
+                self.token_back_mode == "reuse_dispatch_warps"  # nosec B105
+                and sf_window_unit > self.minimum_pacing_window_cycles
             )
             sf_average_window = Int32(sf_window_unit)
             sf_low_window = sf_window_unit * 2 // 5

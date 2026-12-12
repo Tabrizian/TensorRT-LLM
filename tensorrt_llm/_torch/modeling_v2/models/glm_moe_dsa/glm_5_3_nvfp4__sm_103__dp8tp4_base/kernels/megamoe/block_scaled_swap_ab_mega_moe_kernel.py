@@ -1983,8 +1983,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             self.cluster_shape_mn, self.resolved_fallback_cluster_shape_mn, is_fallback_cluster
         )
         finalize_barrier_thread_count = (
-            12 * 32 if self.token_back_mode == "standalone_warps" else 8 * 32
-        )  # nosec B105
+            12 * 32 if self.token_back_mode == "standalone_warps" else 8 * 32  # nosec B105
+        )
         finalize_barrier = pipeline.NamedBarrier(
             barrier_id=13, num_threads=finalize_barrier_thread_count
         )
